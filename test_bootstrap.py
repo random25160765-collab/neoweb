@@ -234,7 +234,7 @@ dir book @
 ~@
 """,
    "book/hello_world.c",
-   '#include<stdio.h>\n\nint main() {\n\tprintf("hello world!\\n");\n\treturn 0;\n}\n')
+   '#include<stdio.h>\n\nint main() {\n\n\tprintf("hello world!\\n");\n\n\treturn 0;\n}\n')
 
 eq("围栏：块内的 << 与 ~@ 是字面，围栏行不落盘",
    """\
@@ -324,7 +324,7 @@ file<c> a @
 ~@
 ~::
 """,
-   "a.c", "int inner;\nint inner;\n")
+   "a.c", "int inner;\n\nint inner;\n")
 
 eq("使用处引入（file 体，跨行）",
    """\
@@ -458,7 +458,7 @@ file<c> a @
 	inner();
 ~@
 """,
-   "a.c", "int outer() {\n\tinner();\n}\n")
+   "a.c", "int outer() {\n\n\tinner();\n}\n")
 
 # ================================================================ 追加接线
 
@@ -1035,7 +1035,7 @@ ok("chain 2000：check 不吃调用栈", chain_src(2000), timeout=20)
 
 eq("chain 2000：tangle 直接追加，不逐层返回",
    chain_src(2000), "a.c",
-   "".join(f"l{i}\n" for i in range(2000)),
+   "\n\n".join(f"l{i}" for i in range(2000)) + "\n",
    timeout=20)
 
 once("环只报一次：a → b → a 不按路径重复",

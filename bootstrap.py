@@ -19,12 +19,40 @@ from dataclasses import dataclass, field
 # ---------------------------------------------------------------- 类型 → 后缀
 
 TYPE_SUFFIX = {
-    "c": ".c", "h": ".h", "cpp": ".cpp", "hpp": ".hpp", "cc": ".cc",
-    "py": ".py", "md": ".md", "nw": ".nw", "json": ".json",
-    "yaml": ".yaml", "yml": ".yml", "html": ".html", "css": ".css",
-    "js": ".js", "ts": ".ts", "sh": ".sh", "txt": ".txt",
-    "cu": ".cu", "svg": ".svg",
+    # C/C++ 与近亲
+    "c": ".c", "h": ".h", "cc": ".cc", "cpp": ".cpp", "cxx": ".cxx",
+    "hpp": ".hpp", "hxx": ".hxx", "cu": ".cu", "cuh": ".cuh", "ptx": ".ptx",
+    "m": ".m", "mm": ".mm", "s": ".s", "asm": ".asm",
+    # 别的语言
+    "rs": ".rs", "go": ".go", "java": ".java", "kt": ".kt", "kts": ".kts",
+    "cs": ".cs", "swift": ".swift", "rb": ".rb", "py": ".py", "pyi": ".pyi",
+    "php": ".php", "pl": ".pl", "lua": ".lua", "dart": ".dart",
+    "zig": ".zig", "nim": ".nim", "jl": ".jl",
+    "ex": ".ex", "exs": ".exs", "erl": ".erl", "hs": ".hs",
+    "ml": ".ml", "mli": ".mli", "scala": ".scala",
+    "clj": ".clj", "cljs": ".cljs",
+    # 前端
+    "js": ".js", "mjs": ".mjs", "cjs": ".cjs", "jsx": ".jsx",
+    "ts": ".ts", "tsx": ".tsx", "vue": ".vue", "svelte": ".svelte",
+    "html": ".html", "htm": ".htm", "css": ".css",
+    "scss": ".scss", "sass": ".sass", "less": ".less",
+    # 数据与配置
+    "json": ".json", "jsonl": ".jsonl", "yaml": ".yaml", "yml": ".yml",
+    "toml": ".toml", "ini": ".ini", "cfg": ".cfg", "conf": ".conf",
+    "env": ".env", "properties": ".properties", "xml": ".xml",
+    "csv": ".csv", "tsv": ".tsv", "sql": ".sql", "proto": ".proto",
+    "graphql": ".graphql", "gql": ".gql",
+    # 文档与图形
+    "md": ".md", "markdown": ".markdown", "rst": ".rst", "tex": ".tex",
+    "txt": ".txt", "org": ".org", "adoc": ".adoc", "nw": ".nw",
+    "svg": ".svg", "dot": ".dot", "mmd": ".mmd",
+    # 脚本与构建
+    "sh": ".sh", "fish": ".fish", "bat": ".bat", "ps1": ".ps1",
+    "cmake": ".cmake", "mk": ".mk", "gradle": ".gradle",
+    "tf": ".tf", "hcl": ".hcl",
+    # 没有后缀：靠文件名本身认
     "makefile": "", "license": "", "gitignore": "",
+    "dockerfile": "", "containerfile": "",
 }
 
 # ---------------------------------------------------------------- AST 节点
@@ -139,9 +167,9 @@ RE_BOOK_ADD   = re.compile(r"^book\s+([\w.-]+)\s*\+=\s*@\s*$")
 RE_PART_DEF   = re.compile(r"^part\s+([\w.-]+)\s*@\s*$")
 RE_PART_ADD   = re.compile(r"^part\s+([\w.-]+)\s*\+=\s*@\s*$")
 
-# 糖：+= 只接一个目标，父恒为左侧对象
+# 糖：+= 只接一个目标，父恒为左侧对象。file 例外：右边可以是一行实例（`<< a >> | << b >>`）。
 RE_DIR_SUGAR  = re.compile(r"^dir\s+([\w.-]+)\s*\+=\s*(dir\s+[\w.-]+|file(?:<[\w-]+>)?\s+[\w.-]+)\s*;\s*$")
-RE_FILE_SUGAR = re.compile(r"^file(?:<([\w-]+)>)?\s+([\w.-]+)\s*\+=\s*(<<[^<>]*>>)\s*;\s*$")
+RE_FILE_SUGAR = re.compile(r"^file(?:<([\w-]+)>)?\s+([\w.-]+)\s*\+=\s*(<<[^<>]*>>(?:\s*\|\s*<<[^<>]*>>)*)\s*;\s*$")
 RE_BOOK_SUGAR = re.compile(r"^book\s+([\w.-]+)\s*\+=\s*(part|essay)\s+(.+?)\s*;\s*$")
 RE_PART_SUGAR = re.compile(r"^part\s+([\w.-]+)\s*\+=\s*(part|essay)\s+(.+?)\s*;\s*$")
 
@@ -484,10 +512,11 @@ class Parser:
         f = self._file_node(name, typ, no)
         f.touched = True
         names = RE_ONE_INST.findall(stmt)
-        if not RE_INSTS.match(stmt) or len(names) != 1:
-            self.err(no, f"file 的 += 只接一个 chunk 实例：{stmt}")
+        if not RE_INSTS.match(stmt) or not names:
+            self.err(no, f"file 的 += 要接 chunk 实例：{stmt}")
             return
-        f.body.append(Inst(names[0], tuple(self.ns), no, self.fname))
+        for nm in names:
+            f.body.append(Inst(nm, tuple(self.ns), no, self.fname))
 
     def _append_book(self, no, name, kw, key):
         if self.book.name != name:
@@ -1040,11 +1069,20 @@ class Document:
         while stack:
             item = stack.pop()
             kind = item[0]
+            if kind == "blank":
+                # 前一行非空才补；下一行以 } 收尾时不补，免得 }; 和它护着的那段分家。
+                nxt = stack[-1] if stack else None
+                if nxt and nxt[0] == "line" and nxt[1].lstrip().startswith("}"):
+                    continue
+                if out and out[-1] != "":
+                    out.append("")
+                continue
             if kind == "line":
                 out.append(item[1])
                 continue
             if kind == "leave":
                 active.discard(item[1])
+                stack.append(("blank",))   # 子块退出：下一行之前补空行
                 continue
             _, cur, ind = item
             if cur.name in active:
@@ -1062,6 +1100,7 @@ class Document:
                 for nm in reversed(ln.names):
                     stack.append(("enter", self._resolve_required(nm, ln.ns, ln.no),
                                   ind + ln.indent))
+                    stack.append(("blank",))   # 实例前空一行
         return out
 
     def _resolve_required(self, name, ns, no):
@@ -1078,9 +1117,11 @@ class Document:
             ch = self._resolve_required(inst.name, inst.ns, inst.no)
             part = []
             self.expand(ch, part)
+            while part and part[-1] == "":
+                part.pop()               # 块尾的空行不落盘：实例之间的分隔统一在下面给
             if not part:
                 continue                 # 待办块、空块：不产出，也不留一个孤零零的空行
-            if out:
+            if out and out[-1] != "":
                 out.append("")           # 实例之间空一行
             out.extend(part)
         return "\n".join(out) + ("\n" if out else "")

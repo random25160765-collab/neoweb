@@ -1,6 +1,6 @@
 # 文本工具
 
-这一篇产 `tangle/util.cpp`。它与语法无关，换成别的语言也用得上——但解析器离不开它。
+这一篇产出 `tangle/util.cpp`。它和语法无关，换成别的语言也用得上，不过解析器离不开它。
 
 ## 一、接线
 
@@ -25,7 +25,7 @@ file<cpp> util @
 
 ## 三、去空白
 
-两个方向分开写，因为调用方要的东西不一样：`trim` 两头去，`rtrim` 只去尾——后者用在"保留行首缩进的比较"上。
+两个方向分开写，因为调用方要的东西不一样：`trim` 两头去，`rtrim` 只去尾，后者用在保留行首缩进的比较上。
 
 << 去空白 >>= @
 	string rtrim(const string& s) {
@@ -43,7 +43,7 @@ file<cpp> util @
 
 ## 四、前缀与空白
 
-`leading_ws` 数的是字符，不是视觉列。对 C/C++ 没差别；对 Python 有——混用 tab 与空格时剥缩进会错位。这个代价写在语法篇里：体里请统一。
+`leading_ws` 数的是字符，不是视觉列。对 C/C++ 没差别，对 Python 有：混用 tab 和空格时剥缩进会错位。这个代价写在语法篇里，体里请统一。
 
 << 前缀与空白 >>= @
 	bool has_prefix(const string& s, const string& p) {
@@ -150,19 +150,52 @@ file<cpp> util @
 
 ## 九、后缀表
 
-类型到后缀的映射。`makefile`、`license` 这类没有后缀，映射到空串——它们靠文件名本身认。
+类型到后缀的映射。`makefile`、`license` 这类没有后缀，映射到空串，靠文件名本身认。
+
+表是手写的，只收常规那些。一门语言一种主要后缀；同一门语言常并存的（`.ex`/`.exs`、`.mjs`/`.cjs`、`.cuh`）一并列上；`.h` 与 `.hpp` 分开，因为 C 与 C++ 混编时这个区别要紧。没列进来的类型加一行就是，知道自己在写什么比省一行重要。
 
 未知类型直接报错，不猜。猜的结果是一个叫 `foo` 的文件，而作者以为会得到 `foo.xyz`。
 
+改这张表时会撞上一次自举的回环：`.tangle-stamp` 优先用旧的 `nw` 铺树，而它不认识你刚加的类型。删掉 `tangle/build/nw`（或 `make clean`），让破点铺第一次，新二进制编出来就认了。
+
 << 后缀表 >>= @
 	string suffix_of(const string& type) {
+		// 按语言分组，认识的都在这儿；不认识的报错，不靠猜。
 		static const map<string, string> m = {
-			{"c", ".c"}, {"h", ".h"}, {"cpp", ".cpp"}, {"hpp", ".hpp"}, {"cc", ".cc"},
-			{"py", ".py"}, {"md", ".md"}, {"nw", ".nw"}, {"json", ".json"},
-			{"yaml", ".yaml"}, {"yml", ".yml"}, {"html", ".html"}, {"css", ".css"},
-			{"js", ".js"}, {"ts", ".ts"}, {"sh", ".sh"}, {"txt", ".txt"},
-			{"cu", ".cu"}, {"svg", ".svg"},
+			// C/C++ 与近亲
+			{"c", ".c"}, {"h", ".h"}, {"cc", ".cc"}, {"cpp", ".cpp"}, {"cxx", ".cxx"},
+			{"hpp", ".hpp"}, {"hxx", ".hxx"}, {"cu", ".cu"}, {"cuh", ".cuh"}, {"ptx", ".ptx"},
+			{"m", ".m"}, {"mm", ".mm"}, {"s", ".s"}, {"asm", ".asm"},
+			// 别的语言
+			{"rs", ".rs"}, {"go", ".go"}, {"java", ".java"}, {"kt", ".kt"}, {"kts", ".kts"},
+			{"cs", ".cs"}, {"swift", ".swift"}, {"rb", ".rb"}, {"py", ".py"}, {"pyi", ".pyi"},
+			{"php", ".php"}, {"pl", ".pl"}, {"lua", ".lua"}, {"dart", ".dart"},
+			{"zig", ".zig"}, {"nim", ".nim"}, {"jl", ".jl"},
+			{"ex", ".ex"}, {"exs", ".exs"}, {"erl", ".erl"}, {"hs", ".hs"},
+			{"ml", ".ml"}, {"mli", ".mli"}, {"scala", ".scala"},
+			{"clj", ".clj"}, {"cljs", ".cljs"},
+			// 前端
+			{"js", ".js"}, {"mjs", ".mjs"}, {"cjs", ".cjs"}, {"jsx", ".jsx"},
+			{"ts", ".ts"}, {"tsx", ".tsx"}, {"vue", ".vue"}, {"svelte", ".svelte"},
+			{"html", ".html"}, {"htm", ".htm"}, {"css", ".css"},
+			{"scss", ".scss"}, {"sass", ".sass"}, {"less", ".less"},
+			// 数据与配置
+			{"json", ".json"}, {"jsonl", ".jsonl"}, {"yaml", ".yaml"}, {"yml", ".yml"},
+			{"toml", ".toml"}, {"ini", ".ini"}, {"cfg", ".cfg"}, {"conf", ".conf"},
+			{"env", ".env"}, {"properties", ".properties"}, {"xml", ".xml"},
+			{"csv", ".csv"}, {"tsv", ".tsv"}, {"sql", ".sql"}, {"proto", ".proto"},
+			{"graphql", ".graphql"}, {"gql", ".gql"},
+			// 文档与图形
+			{"md", ".md"}, {"markdown", ".markdown"}, {"rst", ".rst"}, {"tex", ".tex"},
+			{"txt", ".txt"}, {"org", ".org"}, {"adoc", ".adoc"}, {"nw", ".nw"},
+			{"svg", ".svg"}, {"dot", ".dot"}, {"mmd", ".mmd"},
+			// 脚本与构建
+			{"sh", ".sh"}, {"fish", ".fish"}, {"bat", ".bat"}, {"ps1", ".ps1"},
+			{"cmake", ".cmake"}, {"mk", ".mk"}, {"gradle", ".gradle"},
+			{"tf", ".tf"}, {"hcl", ".hcl"},
+			// 没有后缀：靠文件名本身认
 			{"makefile", ""}, {"license", ""}, {"gitignore", ""},
+			{"dockerfile", ""}, {"containerfile", ""},
 		};
 		auto it = m.find(type);
 		if (it == m.end()) throw Error("", 0, "未知文件类型：<" + type + ">");
