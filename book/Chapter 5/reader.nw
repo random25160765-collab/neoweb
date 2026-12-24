@@ -1,703 +1,421 @@
-# 从第二次调用读回去
+# 阅读器的壳与入口
 
-在「源码」中选择 `examples/fragment.c`，找到第二次调用 `print_rule` 的那一行。左侧两个号码中，一个让同事能精确找到你正在看的那次调用，另一个把人送回原稿。删掉第一次调用后，前一个号码会变，定义却可以纹丝不动。
+这一篇起，书稿开始写出 React 应用的源码。它们挂在 `top` 下的 `app/` 目录里，tangle 到 `tangle/app/`，再由附录 A 的 esbuild 规则打成 bundle、嵌进 `nw`。
 
-## 共同的底稿
+选择 hash 路由（`#/read/<slug>`）而不是浏览器 History 路由，是单文件分发的硬约束：阅读器最常见的打开方式是双击 `weave/index.html`（`file://` 协议），History 路由一旦改路径或刷新就会去找磁盘上不存在的子路径；hash 只改片段，不碰路径，在 `file://` 与 `http://` 下行为完全一致，链接也仍然是真 `<a href="#/…">`，可以中键新开、可以复制地址。
 
-给新阅读器划一块地方。这里追加目录，下一篇再填写其中的样式和图形。它们会同其他产物一样出现在这本书自己的文件树里。
+## 一、共同的底稿：挂载
 
-dir top += dir reader;
+`app/` 放阅读器前端源文件，`embed.py` 负责把 esbuild 打好的样式与脚本读进 `reader.hpp`（不再挂 `reader/` 目录与卷首 SVG）。
+
+dir top += dir app;
 dir top += file<py> embed;
 
-dir reader @
-	file<js> reader;
-	file<css> reader;
-	file<svg> cover;
+dir app @
+	file<jsx> main;
+	file<jsx> icons;
+	file<jsx> cards;
+	file<jsx> scenes;
+	file<jsx> explore;
+	file<js> markdown;
+	file<css> app;
 ~@
 
-file<js> reader @
-	<< 公共入口 >>
-	<< 检索 >>
-	<< 目录交互 >>
-	<< 读者的坐标 >>
-	<< 知识与视图交互 >>
-	<< 按行溯源 >>
-	<< 一层邻居 >>
+## 二、图标
+
+图标统一用 24×24 画布的线性 SVG（stroke 1.8、圆角端点），尺寸由 `size` 一处控制。这里不用图标库 npm 包，直接把需要的二十来个图标的轮廓写成表：没有几千个模块的解析负担，线条粗细与圆角也永远一致。
+
+<< 图标表 >>= @
+	const PATHS = {
+	  library: <><path d="M3 5v14M7 4v16M11 5h9v14h-9z"/><path d="m14 5 3 14M7 4h4"/></>,
+	  book: <><path d="M4 4.5A2.5 2.5 0 0 1 6.5 2H20v18H6.5A2.5 2.5 0 0 0 4 22.5z"/><path d="M4 20V4M8 6h8"/></>,
+	  code: <><path d="m16 18 6-6-6-6M8 6l-6 6 6 6"/><path d="m14.5 4-5 16"/></>,
+	  layers: <><path d="m12 2 10 5-10 5L2 7z"/><path d="m2 12 10 5 10-5M2 17l10 5 10-5"/></>,
+	  network: <><circle cx="5" cy="12" r="3"/><circle cx="19" cy="5" r="3"/><circle cx="19" cy="19" r="3"/><path d="m7.8 10.8 8.4-4.6m-8.4 7 8.4 4.6"/></>,
+	  search: <><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></>,
+	  moon: <path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/>,
+	  sun: <><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></>,
+	  bookmark: <path d="M6 3h12v18l-6-4-6 4z"/>,
+	  external: <><path d="M14 4h6v6M20 4l-9 9"/><path d="M19 13v7H4V5h7"/></>,
+	  x: <path d="m6 6 12 12M18 6 6 18"/>,
+	  copy: <><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4V4h11v1"/></>,
+	  check: <path d="m4 12 5 5L20 6"/>,
+	  menu: <path d="M4 6h16M4 12h16M4 18h16"/>,
+	  chevron: <path d="m9 6 6 6-6 6"/>,
+	  chevronUp: <path d="m6 15 6-6 6 6"/>,
+	  chevronDown: <path d="m6 9 6 6 6-6"/>,
+	  chevronsDown: <><path d="m7 6 5 5 5-5"/><path d="m7 13 5 5 5-5"/></>,
+	  chevronsUp: <><path d="m7 11 5-5 5 5"/><path d="m7 18 5-5 5 5"/></>,
+	  rotateCcw: <><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></>,
+	  folder: <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>,
+	  file: <><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/></>,
+	  link: <><path d="M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1-1"/></>,
+	  sliders: <path d="M4 21v-7m0-4V3m8 18v-9m0-4V3m8 18v-5m0-4V3M1 14h6m2-6h6m2 8h6"/>,
+	}
 ~@
 
-<< 公共入口 >>= @
-	(() => {
-	'use strict'
-	const $ = (s, root = document) => root.querySelector(s)
-	const all = (s, root = document) => [...root.querySelectorAll(s)]
-	const view = document.body.dataset.view
-	const main = $('main')
-	const pages = library.pages.map(([title, url, path, text]) => ({title, url, path, text}))
-	const chunks = library.chunks.map(([name, url, path, line, refs, text, todo, numbers], id) =>
-	  ({id, name, url, path, line, refs, text, todo, numbers, parents: [], files: []}))
-	const files = library.files.map(([name, roots, lines], id) => ({id, name, roots, lines}))
-	const notes = (library.notes || []).map(([name, title, type, label, url, text, path, line, bid, fields = []], id) =>
-	  ({id, name, title, type, label, url, text, path, line, bid, fields}))
-	const views = library.views || []
-	const number = i => String(i + 1).padStart(2, '0')
-	const graph = id => 'graph.html#q-' + id
-	const source = (file, line) => 'source.html#f-' + file.id + (line ? '-L' + line : '')
-	const active = pages.find(p => location.pathname.endsWith('/' + p.url))
-	const key = 'nw.read.' + location.href.split(/[#?]/)[0].split('/').slice(0,-1).join('/')
-	function element(tag, text, cls) {
-	  const node = document.createElement(tag)
-	  if (text != null) node.textContent = text
-	  if (cls) node.className = cls
-	  return node
+file<jsx> icons @
+	<< 图标 >>
+~@
+
+<< 图标 >>= @
+	import React from 'react'
+
+	<< 图标表 >>
+
+	export function Icon({ name, size = 18, className = '' }) {
+	  return (
+	    <svg className={'icon ' + className} width={size} height={size} viewBox="0 0 24 24"
+	         fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"
+	         aria-hidden="true">{PATHS[name] || PATHS.book}</svg>
+	  )
 	}
-	function link(text, url, cls) {
-	  const a = element('a', text, cls)
-	  a.href = url
-	  return a
-	}
-	function button(text, handler, cls) {
-	  const b = element('button', text, cls)
-	  b.onclick = handler
-	  return b
-	}
-	function pref(name, value) {
+
+~@
+
+## 三、本地偏好
+
+`localStorage` 在无痕窗口、某些 `file://` 策略或配额满时都可能抛异常。所有读写包一层 `try/catch`，读写失败退回内存默认值，阅读本身不受任何影响。
+
+主题存 `nw-theme`（`light`/`dark`），写到 `<html data-theme>` 上，CSS 变量整体切换。书签和阅读进度以书名做命名空间（`nw.bookmarks.<书名>`、`nw.last.<书名>`、`nw.view.<书名>`），同一浏览器读两本书互不串味。
+
+## 四、入口、路由与数据索引
+
+`main.jsx` 从 `<script id="nw-data" type="application/json">` 读第一份数据；在 HTTP 服务下每 1 秒问一次 `/__version`，版本变了拉新页面解析其中的 JSON，整体替换 `data` state——React 按组件身份复用 DOM，读者停留的页签、hash 和滚动位置都不丢。`file://` 下不轮询，零网络请求。
+
+[[ 阅读器热更新 ]]<decision> @
+area 阅读器;
+状态 已接入;
+watch 重渲染先写临时目录再 rename 换入 `index.html`，所以浏览器任何时候读到的都是完整文件。前端只轮询 `/__version` 这几十个字节，版本没变就不拉整页，避免了每秒下载好几 MB 单文件的开销。数据更新后书签、阅读位置与视图偏好仍在原 key 下生效。
+~@
+
+<< 入口与状态 >>= @
+	import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react'
+	import { createRoot } from 'react-dom/client'
+	import '../build/web/node_modules/katex/dist/katex-slim.css'
+	import './app.css'
+	import { Icon } from './icons.jsx'
+	import { ReaderScene, DocsScene } from './scenes.jsx'
+	import { SourceScene, GraphScene, SearchModal } from './explore.jsx'
+	import { AppContext, PeekBox } from './cards.jsx'
+
+	function store(key, value) {
 	  try {
-	    if (value === undefined) return localStorage.getItem(name)
-	    localStorage.setItem(name, value)
+	    if (value === undefined) return localStorage.getItem(key)
+	    localStorage.setItem(key, value)
 	  } catch {}
+	  return null
 	}
-	function theme() {
-	  const root = document.documentElement
-	  root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark'
-	  pref('nw-theme', root.dataset.theme)
+
+	function parseHash(raw) {
+	  const h = (raw || '').replace(/^#/, '')
+  const known = ['library', 'read', 'source', 'structure', 'graph', 'index', 'docs']
+  if (!h.startsWith('/')) return { area: 'read', slug: '', query: new URLSearchParams() }
+  const qi = h.indexOf('?')
+  const pathPart = qi >= 0 ? h.slice(0, qi) : h
+  const query = new URLSearchParams(qi >= 0 ? h.slice(qi + 1) : '')
+  const segs = pathPart.split('/').filter(Boolean)
+  const area = segs[0] === 'library' ? 'read' : (known.includes(segs[0]) ? segs[0] : 'read')
+	  let slug = ''
+	  try { slug = segs[1] ? decodeURIComponent(segs[1]) : '' } catch { slug = segs[1] || '' }
+	  return { area, slug, query }
 	}
-	$('#theme').onclick = theme
-	$('nav [data-tab="' + view + '"]').setAttribute('aria-current', 'page')
-	if (active) pref(key, active.url)
-	const last = pages.find(p => p.url === pref(key))
-	if (pages.length) $('[data-tab=read]').href = (last || pages[0]).url
-	for (const c of chunks) for (const i of c.refs) {
-	  if (typeof i === 'number') chunks[i].parents.push(c)
+
+	function useRoute() {
+	  const [route, setRoute] = useState(() => parseHash(location.hash))
+	  useEffect(() => {
+	    const onHash = () => setRoute(parseHash(location.hash))
+	    addEventListener('hashchange', onHash)
+	    return () => removeEventListener('hashchange', onHash)
+	  }, [])
+	  return route
 	}
-	for (const f of files) {
-	  const pending = f.roots.slice(), seen = new Set()
-	  while (pending.length) {
-	    const id = pending.pop()
-	    if (typeof id !== 'number' || seen.has(id)) continue
-	    seen.add(id)
-	    chunks[id].files.push(f)
-	    if (!chunks[id].todo) for (const ref of chunks[id].refs) pending.push(ref)
+
+	function buildModel(data) {
+	  const pagesBySlug = new Map(data.pages.map(p => [p.slug, p]))
+	  const essaysBySlug = new Map(data.essays.map(e => [e.slug, e]))
+	  const citesNote = new Map(), citesChunk = new Map()
+	  for (const c of data.cites) {
+	    if (c.resolved < 0) continue
+	    if (c.targetKind === 'note') {
+	      if (!citesNote.has(c.resolved)) citesNote.set(c.resolved, [])
+	      citesNote.get(c.resolved).push(c)
+	    } else {
+	      if (!citesChunk.has(c.resolved)) citesChunk.set(c.resolved, [])
+	      citesChunk.get(c.resolved).push(c)
+	    }
 	  }
-	}
-	async function copy(b, text) {
-	  const saved = b.textContent
-	  try {
-	    await navigator.clipboard.writeText(text)
-	    b.textContent = '已复制'
-	  } catch {
-	    const area = element('textarea')
-	    area.value = text
-	    document.body.append(area)
-	    area.select()
-	    b.textContent = document.execCommand('copy') ? '已复制' : '请手动复制'
-	    area.remove()
-	    b.focus()
+	  const relOutNote = new Map(), relInNote = new Map(), relOutChunk = new Map(), relInChunk = new Map()
+	  const push = (map, k, v) => { if (!map.has(k)) map.set(k, []); map.get(k).push(v) }
+	  for (const r of data.relations) {
+	    if (r.srcNote) push(relOutNote, r.src, r); else push(relOutChunk, r.src, r)
+	    if (r.dstNote) push(relInNote, r.dst, r); else push(relInChunk, r.dst, r)
 	  }
-	  setTimeout(() => b.textContent = saved, 1500)
+	  const recordsMap = new Map()
+	  for (const rec of data.records) {
+	    if (!recordsMap.has(rec.key)) recordsMap.set(rec.key, [])
+	    recordsMap.get(rec.key).push(rec)
+	  }
+	  // 索引页类型集合：与旧 catalogs_of 一致——views 里有 index 规则就按声明的键收，
+	  // 没声明时退回收正文里带勾选项的知识类型；两类都只收确实有该类型 note 的。
+	  const requested = new Set()
+	  for (const v of data.views) for (const r of v.rules) if (r.mode === 'index') requested.add(r.key)
+	  const isCheck = t => /^[-*] \[[ xX]\]/.test(t)
+	  const catTypes = new Map()
+	  for (const n of data.notes) {
+	    if (catTypes.has(n.type)) continue
+	    if (requested.size ? !requested.has(n.type) : !n.body.some(l => isCheck(l.trim()))) continue
+	    catTypes.set(n.type, n.typeLabel)
+	  }
+	  return { pagesBySlug, essaysBySlug, citesNote, citesChunk, relOutNote, relInNote,
+	           relOutChunk, relInChunk, recordsMap, catTypes }
 	}
 ~@
 
-## 两个方向的链接
+`buildModel` 把跨卡片的查询一次性算成 Map：每张知识卡渲染时查「谁引了我」「和我有什么关系」都是 O(1) 取数组，而不是每张卡把全书的 `cites` 和 `relations` 各扫一遍。一本书几百张卡时，这个预计算决定了页面切换是否跟手。
 
-文件视图沿着产物顺序，逐行列出定义。引用图只画选中块左右的一层。读者在一个大项目里点开公共工具时，首先要辨认的是哪些直接使用者依赖它。把所有祖先都摊开，很快就只剩一团线了。
+`catTypes` 保留了旧实现里"空索引不开页"的规则：`view` 里写了 `check index` 但书里还没有 `check` 类型实例时，目录页不出这个链接，也就不会点过去是一张空表。
 
-<< 按行溯源 >>= @
-	function browser(label, items, url, choose, draw) {
-	  main.className = 'browser'
-	  const side = element('aside'), pane = element('section', null, 'pane')
-	  const filter = element('input')
-	  filter.type = 'search'
-	  filter.placeholder = '筛选' + label
-	  filter.setAttribute('aria-label', filter.placeholder)
-	  const toolbar = element('div',null,'filter')
-	  toolbar.append(element('h2',label + ' · ' + items.length), filter)
-	  side.append(toolbar)
-	  main.replaceChildren(side, pane)
-	  if (!items.length) {
-	    pane.append(element('h1','这里还没有' + label), link('返回目录','index.html'))
-	    return
-	  }
-	  const links = items.map(item => {
-	    const a = link(item.name, url(item))
-	    side.append(a)
-	    return a
+<< 应用外壳 >>= @
+	const NAV_ITEMS = [
+	  { key: 'read', label: '阅读', icon: 'book' },
+	  { key: 'docs', label: '文档', icon: 'layers' },
+	  { key: 'source', label: '源码', icon: 'code' },
+	  { key: 'graph', label: '结构', icon: 'network' },
+	]
+
+	function App() {
+	  const [data, setData] = useState(() => JSON.parse(document.getElementById('nw-data').textContent))
+	  const route = useRoute()
+	  const model = useMemo(() => buildModel(data), [data])
+	  const [theme, setThemeState] = useState(() => store('nw-theme') || 'light')
+	  const [bookmarks, setBookmarks] = useState(() => {
+	    try { return JSON.parse(store('nw.bookmarks.' + data.title) || '[]') } catch { return [] }
 	  })
-	  filter.oninput = () => links.forEach(a => a.hidden = !a.textContent.toLowerCase().includes(filter.value.toLowerCase()))
-	  function render() {
-	    const [i, line] = choose()
-	    const selected = items[i] || items[0]
-	    links.forEach((a,j) => a.classList.toggle('here',j === selected.id))
-	    if (innerWidth > 890) side.scrollTop = Math.max(0,links[selected.id].offsetTop - side.clientHeight * .45)
-	    pane.replaceChildren()
-	    scrollTo(0,0)
-	    draw(pane,selected,line)
-	  }
-	  addEventListener('hashchange',render)
-	  render()
-	}
+	  const [searchOpen, setSearchOpen] = useState(false)
+	  const [reveal, setReveal] = useState(null)
+	  const [peek, setPeek] = useState(null)
+	  const peekSourceRef = useRef(null)
+	  const [fontSize, setFontSize] = useState(() => Number(store('nw-font')) || 17)
+	  const versionRef = useRef(null)
+	  const bookKey = data.title
 
-	function codeView(pane,f,line) {
-	  const top = element('div',null,'sourceTop')
-	  top.append(element('h1',f.name))
-	  pane.append(top)
-	  if (!Array.isArray(f.lines)) {
-	    pane.append(element('p',f.lines,'miss'))
-	    return
-	  }
-	  const text = () => f.lines.map(l => l[2] + '\n').join('')
-	  top.append(element('small', f.lines.length + ' 行'), button('复制文件',e => copy(e.currentTarget,text())))
-	  const roots = element('div',null,'roots')
-	  for (const i of new Set(f.roots)) if (chunks[i]) roots.append(link(chunks[i].name,graph(i)))
-	  pane.append(roots)
-	  const code = element('div', null, 'listing')
-	  code.tabIndex = 0
-	  for (const [i, [id,no,body]] of f.lines.entries()) {
-	    const row = element('div',null,'row')
-	    row.id = 'L' + (i+1)
-	    const anchor = link(i+1,source(f,i+1),'num')
-	    const origin = no ? link(chunks[id].name + ' · ' + no,chunks[id].url + '~' + no,'origin') : element('span')
-	    if (no) origin.title = chunks[id].path + ':' + no + ' · 回到定义'
-	    row.append(anchor,origin,element('code',body))
-	    code.append(row)
-	  }
-	  pane.append(code)
-	  const hit = document.getElementById('L'+line)
-	  if (hit) {
-	    hit.classList.add('lit')
-	    hit.scrollIntoView({block:'center'})
-	  }
-	}
-~@
+	  useEffect(() => {
+	    document.documentElement.dataset.theme = theme
+	    store('nw-theme', theme)
+	  }, [theme])
 
-<< 一层邻居 >>= @
-	function relations(pane,c) {
-	  pane.append(element('div','REFERENCE GRAPH','eyebrow'),element('h1',c.name))
-	  const board = element('div',null,'board')
-	  const column = (title,cls) => {
-	    const el = element('div',null,cls)
-	    el.append(element('small',title))
-	    board.append(el)
-	    return el
-	  }
-	  const left = column('来自','inputs')
-	  const center = column('当前定义','focus')
-	  const right = column('指向','outputs')
-	  const node = item => {
-	    const a = link(item.name,graph(item.id))
-	    if (item.todo) a.append(element('small','TODO'))
-	    return a
-	  }
-	  for (const p of new Set(c.parents)) left.append(node(p))
-	  for (const f of c.files) if (f.roots.includes(c.id)) left.append(link(f.name,source(f),'file'))
-	  center.append(link(c.name,c.url))
-	  for (const i of new Set(c.refs)) right.append(typeof i === 'number' ? node(chunks[i]) : element('span',i,'miss'))
-	  for (const [a,b,label,url] of library.edges) {
-	    const edge = (id, side) => {
-	      const target = nodes[id]
-	      const el = target ? node(target) : link(url.split('#')[0],url)
-	      el.append(element('small',label))
-	      side.append(el)
-	    }
-	    if (a === c.id) edge(b,right)
-	    if (b === c.id) edge(a,left)
-	  }
-	  for (const col of [left,right]) if (col.children.length === 1) col.append(element('span','无直接引用'))
-	  const paths = element('div',null,'roots')
-	  for (const f of c.files) paths.append(link(f.name + ' ↗',source(f)))
-	  const pre = element('pre',null,'code')
-	  pre.append(element('code',c.text))
-	  pane.append(board,paths,link('阅读原文 →',c.url,'back'),pre)
-	  const svg = document.createElementNS('http://www.w3.org/2000/svg','svg')
-	  board.prepend(svg)
-	  function connect() {
-	    svg.replaceChildren()
-	    const bounds = svg.getBoundingClientRect()
-	    if (!bounds.width) return
-	    function point(el, rightSide) {
-	      const r = el.getBoundingClientRect()
-	      return [r[rightSide ? 'right' : 'left'] - bounds.left, r.top + r.height / 2 - bounds.top]
-	    }
-	    for (const col of [left,right]) for (const a of all('a',col)) {
-	      const [x,y] = point(a,col === left)
-	      const [u,v] = point($('a',center),col === right)
-	      const path = document.createElementNS(svg.namespaceURI,'path')
-	      const mid = (x + u) / 2
-	      path.setAttribute('d','M'+x+' '+y+'C'+mid+' '+y+' '+mid+' '+v+' '+u+' '+v)
-	      path.setAttribute('stroke','var(--blue)')
-	      path.setAttribute('fill','none')
-	      svg.append(path)
-	    }
-	  }
-	  const observer = new ResizeObserver(connect)
-	  observer.observe(board)
-	  addEventListener('hashchange',() => observer.disconnect(),{once:true})
-	  connect()
-	}
-
-	setupSearch()
-	if (view === 'read') reading()
-	initKnowledgeReading()
-	if (view === 'home' && $('#start')) cover()
-	if (view === 'source') browser('产物文件',files,f => source(f),() => {
-	  const m = /^#f-(\d+)(?:-L(\d+))?$/.exec(location.hash)
-	  const entry = files.find(f => /(^|\/)main\.[\w+]+$/i.test(f.name)) ||
-	    files.find(f => Array.isArray(f.lines) && f.lines.some(l => /\bmain\s*\(/.test(l[2]))) ||
-	    files.find(f => f.lines.length)
-	  return [m ? Number(m[1]) : entry?.id, Number(m?.[2])]
-	},codeView)
-	const nodes = chunks.concat(notes.map(n => ({
-	  ...n, id: chunks.length + n.id, name: '［' + n.label + '］' + (n.name || n.title),
-	  refs: [], parents: [], files: []
-	})))
-	if (view === 'graph') browser('代码与知识',nodes,c => graph(c.id),() => {
-	  const id = /^#q-(\d+)$/.exec(location.hash)
-	  const related = chunks.find(c => c.files.length && c.refs.length >= 3 && c.refs.length <= 6) ||
-	    chunks.find(c => c.parents.length && c.refs.length) || chunks.find(c => c.refs.length)
-	  return [id ? Number(id[1]) : related?.id]
-	},relations)
-	<< 索引上的两个问题 >>
-	})()
-~@
-
-两棵树可以查同一个词。搜完整的块名时，树叶往往只写了短名，必须用它的编号找回原名。搜路径时同样如此，文件旁边只印了最后一段。
-
-<< 索引上的两个问题 >>= @
-	if (view === 'tree') {
-	  for (const row of all('li[id^=q-]')) $('.qid',row)?.replaceWith(link('引用 ↗',graph(row.id.slice(2)),'qid'))
-	  for (const label of all('.file')) {
-	    const f = files.find(f => f.name === label.dataset.path)
-	    if (f) label.after(link('源码 ↗',source(f),'qid'))
-	  }
-	  const tools = element('div',null,'treeTools')
-	  const filter = element('input')
-	  filter.type = 'search'
-	  filter.placeholder = '筛选块、命名空间或路径'
-	  filter.setAttribute('aria-label', filter.placeholder)
-	  const toggle = open => all('details',main).forEach(d => d.open = open)
-	  tools.append(filter, button('全部展开',() => toggle(true)),button('全部收起',() => toggle(false)))
-	  $('.lead').after(tools)
-	  filter.oninput = () => {
-	    const q = filter.value.trim().toLowerCase()
-	    for (const li of all('li',main).reverse()) {
-	      const head = $(':scope > details > summary',li) || li
-	      const full = li.id ? chunks[Number(li.id.slice(2))]?.name : $('.file',head)?.dataset.path
-	      const match = (head.textContent + ' ' + (full || '')).toLowerCase().includes(q)
-	      li.hidden = !match && !li.querySelector('li:not([hidden])')
-	      if (match) for (const child of all('li',li)) child.hidden = false
-	    }
-	    toggle(true)
-	  }
-	}
-~@
-
-## 在全书中找一个词
-
-按 Ctrl K，输入 `dedent`。名字直接命中的条目排在包含这个词的正文之前。结果保留篇路径与上下文，回车打开当前一项。在本机直接打开文件时，浏览器可能禁止跨文件请求，因此数据随普通脚本载入。
-
-<< 检索 >>= @
-	function setupSearch() {
-	  const modal = $('#search'), input = $('input', modal), list = $('#matches')
-	  const entries = [
-	    ...pages.map(p => ['篇', p.title, p.url, '', p.path]),
-	    ...library.passages.map(([url,text]) => {
-	      const title = pages.find(p => p.url === url.split('#')[0])?.title || ''
-	      return ['段', text.startsWith('#') ? text.replace(/^#+\s*/, '') : title, url, text, url]
-	    }),
-	    ...chunks.map(c => ['块', c.name, c.url, c.text, c.path + ':' + c.line]),
-	    ...notes.map(n => ['知识', n.label && n.label !== n.title ? n.title + '（' + n.label + '）' : n.title, n.url, [n.text, ...n.fields.flat()].join(' '), n.path + ':' + n.line]),
-	    ...files.map(f => ['文件', f.name, source(f), '', 'tangle'])
-	  ]
-	  let selected
-	  function results() {
-	    const q = input.value.trim().toLowerCase()
-	    selected = 0
-	    list.replaceChildren()
-	    const hits = []
-	    for (const [type, title, url, text, path] of entries) {
-	      if (!q && type === '段') continue
-	      const pos = type === '段' ? -1 : title.toLowerCase().indexOf(q)
-	      const at = pos >= 0 ? -1 : text.toLowerCase().indexOf(q)
-	      if (pos < 0 && at < 0) continue
-	      const hint = at < 0 ? path : text.slice(Math.max(0, at - 25), at + q.length + 42)
-	      hits.push({type, title, url, hint, score: pos < 0 ? 3 : pos ? 2 : title.length === q.length ? 0 : 1})
-	    }
-	    list.append(element('small', q ? hits.length + ' 条结果，按 ↑ ↓ 选择' : '浏览全书 · 输入关键词筛选'))
-	    for (const h of hits.sort((a,b) => a.score - b.score)) {
-	      const a = link('', h.url)
-	      a.append(element('small', h.type), element('strong', h.title), element('span', h.hint))
-	      a.onclick = () => {
-	          modal.close()
-	          if (a.hash && a.href === location.href) requestAnimationFrame(() => dispatchEvent(new Event('hashchange')))
-	        }
-	      list.append(a)
-	    }
-	    list.scrollTop = 0
-	    $('a', list)?.classList.add('picked')
-	  }
-	  function open() {
-	    modal.showModal()
-	    input.focus()
-	    input.select()
-	    results()
-	  }
-	  $('#find').onclick = open
-	  $('#close').onclick = () => modal.close()
-	  modal.onclick = e => { if (e.target === modal) modal.close() }
-	  input.oninput = results
-	  $('form', modal).onsubmit = e => {
-	    e.preventDefault()
-	    $('.picked', list)?.click()
-	  }
-	  input.onkeydown = e => {
-	    if (!['ArrowDown','ArrowUp'].includes(e.key)) return
-	    e.preventDefault()
-	    const rows = all('a', list)
-	    if (!rows.length) return
-	    rows[selected].classList.remove('picked')
-	    selected = (rows.length + selected + (e.key === 'ArrowDown' ? 1 : -1)) % rows.length
-	    rows[selected].classList.add('picked')
-	    rows[selected].scrollIntoView({block:'nearest'})
-	  }
-	  document.addEventListener('keydown', e => {
-	    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-	      e.preventDefault()
-	      open()
-	    }
-	  })
-	}
-~@
-
-## 长篇里的路标
-
-[[ 读者的坐标 ]]<decision> @
-area 阅读;
-书签指向最近打开的一篇，字号和配色同样由当前浏览器记住。不能使用本地存储的浏览器仍能翻页。长块默认只露出开头，来自产物的定位会主动打开它。
-一条链接可能落在读者收起的段落里。例如从检索结果进入 [[剥缩进]]，锚点正确，正文却还在折叠层下面。定位时应从目标向外走，逐层打开遮住它的内容。这次展开只为这次跳转服务，读者为整本书选定的偏好仍然保留。
-~@ -> << 读者的坐标 >>= @
-	function reading() {
-	  const rail = $('.rail')
-	  const side = $('aside')
-	  const here = $('.here', side)
-	  if (here) side.scrollTop = here.offsetTop - side.clientHeight * .33
-	  const meta = element('div', null, 'meta')
-	  meta.append(button('☰ 目录', () => side.classList.toggle('open'), 'drawer'),
-	    element('span', number(pages.indexOf(active)) + ' / ' + pages.length),
-	    element('span', active?.path))
-	  let size = Number(pref('nw-font')) || 17
-	  function resize(delta) {
-	    size = Math.max(15, Math.min(23, size + delta))
-	    main.style.fontSize = size + 'px'
-	    pref('nw-font', size)
-	  }
-	  resize(0)
-	  meta.append(button('A−', () => resize(-1)), button('A+', () => resize(1)))
-	  main.prepend(meta)
-	  if (!$('h1',main)) meta.after(element('h1',active?.title))
-	  document.addEventListener('click', e => {
-	    if (!side.contains(e.target) && !e.target.closest('.drawer')) side.classList.remove('open')
-	  })
-	  document.addEventListener('keydown', e => { if (e.key === 'Escape') side.classList.remove('open') })
-	  const headings = all('h2,h3', main)
-	  if (headings.length) rail.append(element('strong', '本篇目录'))
-	  const pointers = headings.map((h,i) => {
-	    h.id ||= 's-' + i
-	    const a = link(h.textContent, '#' + h.id, h.localName)
-	    rail.append(a)
-	    return a
-	  })
-	  const figures = all('.chunk',main)
-	  if (figures.length) rail.append(element('strong', '代码块 · ' + figures.length))
-	  for (const fig of figures) {
-	    const c = chunks[fig.dataset.chunk]
-	    const head = $('figcaption', fig)
-	    const entry = link(c.name, '#' + fig.id, 'item')
-	    rail.append(entry)
-	    $('.tree',head).href = graph(c.id)
-	    for (const old of all('.home',head)) {
-	      const f = files.find(f => f.name === old.textContent)
-	      if (!f) continue
-	      const i = Array.isArray(f.lines) ? f.lines.findIndex(l => l[0] === c.id) + 1 : 0
-	      old.replaceWith(link(f.name, source(f,i), 'home'))
-	    }
-	    const pre = $('pre',fig)
-	    head.append(button('复制', e => copy(e.currentTarget,c.text)), element('button','收起'))
-	    if (pre.scrollHeight > 580) {
-	      const more = button('展开全部 · ' + c.text.trimEnd().split('\n').length + ' 行', () => {
-	        pre.classList.remove('short')
-	        more.remove()
-	      }, 'more')
-	      pre.classList.add('short')
-	      pre.after(more)
-	    }
-	  }
-	  function progress() {
-	    const len = document.documentElement.scrollHeight - innerHeight
-	    $('.progress').style.width = (len ? scrollY / len * 100 : 100) + '%'
-	    const i = headings.filter(h => h.getBoundingClientRect().top < 145).length - 1
-	    pointers.forEach((p,j) => p.classList.toggle('selected',i === j))
-	  }
-	  addEventListener('scroll', progress, {passive:true})
-	  progress()
-	  function locate() {
-	    const [id, line] = location.hash.slice(1).split('~')
-	    let target = document.getElementById(id)
-	    if (!target) {
-	      try { target = document.getElementById(decodeURIComponent(id)) } catch {}
-	    }
-	    if (target?.matches('.note-anchor')) target = target.closest('.note')
-	    if (target?.matches('.passage')) target = target.nextElementSibling
-	    $('.trace')?.remove()
-	    $('.traced')?.classList.remove('traced')
-	    if (!target) return
-	    // 目标落在折叠的 note、被视图折叠的知识或被收起的 details 里时，先展开再定位。
-	    for (let el = target; el && el !== document; el = el.parentElement) {
-	      if (el.tagName === 'DETAILS') el.open = true
-	      if (el.reveal) el.reveal()
-	    }
-	    for (const d of all('details', target)) d.open = true
-	    if (line && target.matches('.chunk')) {
-	      const c = chunks[target.dataset.chunk]
-	      $('.more',target)?.click()
-	      const pre = $('pre',target)
-	      if (pre.hidden) $('figcaption button:last-child',target).click()
-	      const row = c.numbers.indexOf(Number(line))
-	      if (row >= 0) {
-	        $('figcaption',target).after(element('div',c.path + ' · 第 ' + Number(line) + ' 行','trace'))
-	        pre.style.setProperty('--row',row)
-	        pre.classList.add('traced')
-	        const style = getComputedStyle(pre)
-	        const offset = parseFloat(style.paddingTop) + (row + .5) * parseFloat(style.lineHeight)
-	        scrollBy(0,pre.getBoundingClientRect().top + offset - innerHeight / 2)
-	        return
+	  useEffect(() => {
+	    const onKey = e => {
+	      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+	        e.preventDefault()
+	        setSearchOpen(true)
 	      }
 	    }
-	    target.scrollIntoView()
+	    document.addEventListener('keydown', onKey)
+	    return () => document.removeEventListener('keydown', onKey)
+	  }, [])
+
+	  useEffect(() => {
+	    if (location.protocol === 'file:') return
+	    let stopped = false
+	    const tick = async () => {
+	      try {
+	        const v = await fetch('/__version', { cache: 'no-store' })
+	        if (!v.ok) return
+	        const ver = (await v.text()).trim()
+	        if (versionRef.current === null) { versionRef.current = ver; return }
+	        if (ver === versionRef.current) return
+	        const res = await fetch('/index.html', { cache: 'no-store' })
+	        if (!res.ok) return
+	        const doc = new DOMParser().parseFromString(await res.text(), 'text/html')
+	        const raw = doc.getElementById('nw-data')?.textContent
+	        if (!raw) return
+	        const next = JSON.parse(raw)
+	        versionRef.current = ver
+	        if (!stopped) setData(next)
+	      } catch {}
+	    }
+	    tick()
+	    const timer = setInterval(tick, 1000)
+	    return () => { stopped = true; clearInterval(timer) }
+	  }, [])
+
+  const nav = useMemo(() => ({
+    docs: type => '#/docs' + (type ? '/' + encodeURIComponent(type) : ''),
+    read: (slug, at, line) => {
+      const q = new URLSearchParams()
+      if (at) q.set('at', at)
+      if (line) q.set('line', String(line))
+      const s = q.toString()
+      return `#/read/${slug}` + (s ? '?' + s : '')
+    },
+	    source: (file, line) => {
+	      const q = new URLSearchParams()
+	      if (file) q.set('file', file)
+	      if (line) q.set('line', String(line))
+	      const s = q.toString()
+	      return '#/source' + (s ? '?' + s : '')
+	    },
+    graph: key => '#/graph' + (key ? '?node=' + encodeURIComponent(key) : ''),
+	  }), [])
+
+	  const lastSlug = store('nw.last.' + bookKey)
+	  const firstSlug = data.essays[0]?.slug || ''
+	  const readTarget = lastSlug && model.essaysBySlug.has(lastSlug) ? lastSlug : firstSlug
+
+	  const routeKey = [route.area, route.slug, route.query.get('at') || ''].join('|')
+	  const placeRef = useRef('')
+	  useEffect(() => {
+	    if (route.area !== 'read' || !route.slug || !model.pagesBySlug.has(route.slug)) return
+	    store('nw.last.' + bookKey, route.slug)
+	    const at = route.query.get('at')
+	    if (at) {
+	      setReveal({ at, ts: Date.now() })
+	      let t2 = null
+	      let alive = true
+	      const scrollToTarget = () => {
+	        if (!alive) return false
+	        let el = document.getElementById(at)
+	        if (!el) { try { el = document.getElementById(decodeURIComponent(at)) } catch {} }
+	        if (!el) return false
+	        for (let p = el.parentElement; p; p = p.parentElement) if (p.tagName === 'DETAILS') p.open = true
+	        el.scrollIntoView({ block: 'center' })
+	        el.classList.add('flash')
+	        setTimeout(() => el.classList.remove('flash'), 1800)
+	        return true
+	      }
+	      const t1 = setTimeout(() => { if (!scrollToTarget()) t2 = setTimeout(scrollToTarget, 120) }, 30)
+	      placeRef.current = [route.area, route.slug].join('|')
+	      return () => { alive = false; clearTimeout(t1); if (t2) clearTimeout(t2) }
+	    }
+	    const place = [route.area, route.slug].join('|')
+	    if (placeRef.current !== place) {
+	      placeRef.current = place
+	      window.scrollTo(0, 0)
+	    }
+	  }, [routeKey, model])
+
+	  const toggleBookmark = useCallback(item => {
+	    setBookmarks(prev => {
+	      const key = item.kind + ':' + item.id
+	      const exists = prev.some(b => b.kind + ':' + b.id === key)
+	      const next = exists ? prev.filter(b => b.kind + ':' + b.id !== key) : [{ ...item, key }, ...prev].slice(0, 100)
+	      store('nw.bookmarks.' + data.title, JSON.stringify(next))
+	      return next
+	    })
+	  }, [data.title])
+
+	  const resizeFont = delta => {
+	    const next = Math.max(15, Math.min(23, fontSize + delta))
+	    setFontSize(next)
+	    store('nw-font', String(next))
 	  }
-	  addEventListener('hashchange',locate)
-	  requestAnimationFrame(locate)
+
+	  const closePeek = useCallback(restoreFocus => {
+	    const el = peekSourceRef.current
+	    peekSourceRef.current = null
+	    setPeek(null)
+	    if (restoreFocus && el && el.isConnected) {
+	      el.scrollIntoView({ block: 'center' })
+	      el.classList.add('ref-flash')
+	      setTimeout(() => el.classList.remove('ref-flash'), 1500)
+	      el.focus({ preventScroll: true })
+	    }
+	  }, [])
+
+	  const openPeek = useCallback((citeId, sourceEl) => {
+	    peekSourceRef.current = sourceEl || null
+	    setPeek({ citeId })
+	  }, [])
+
+	  useEffect(() => {
+	    const onKey = e => { if (e.key === 'Escape' && peek) closePeek(true) }
+	    const onHash = () => closePeek(false)
+	    document.addEventListener('keydown', onKey)
+	    window.addEventListener('hashchange', onHash)
+	    return () => {
+	      document.removeEventListener('keydown', onKey)
+	      window.removeEventListener('hashchange', onHash)
+	    }
+	  }, [peek, closePeek])
+
+	  const ctx = {
+	    data, model, route, nav, theme, setTheme: () => setThemeState(t => t === 'dark' ? 'light' : 'dark'),
+	    bookmarks, toggleBookmark, searchOpen, setSearchOpen, reveal, setReveal, fontSize, resizeFont, store,
+	    openPeek, closePeek,
+	  }
+
+  const activeArea = route.area === 'index' ? 'docs' : (route.area === 'structure' ? 'graph' : route.area)
+  const activeHref = area => {
+    if (area === 'read') return nav.read(readTarget)
+    if (area === 'docs') return nav.docs()
+    if (area === 'source') return nav.source()
+    return '#' + '/' + area
+  }
+
+  return (
+    <AppContext.Provider value={ctx}>
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="topbar-inner">
+          <a className="brand" href={nav.read(readTarget)} aria-label="回到阅读">neoweb</a>
+          <nav className="tabs" aria-label="场景">
+            {NAV_ITEMS.map(it => (
+              <a key={it.key} className="tab" data-tab={it.key} href={activeHref(it.key)}
+                 aria-current={activeArea === it.key ? 'page' : undefined}>
+                <Icon name={it.icon} size={17}/><span>{it.label}</span>
+              </a>
+            ))}
+          </nav>
+          <div className="tools">
+            <button type="button" className="search-btn" aria-label="搜索全书" onClick={() => setSearchOpen(true)}>
+              <Icon name="search" size={16}/><span className="search-text">搜索全书</span><kbd>Ctrl K</kbd>
+            </button>
+            <button type="button" className="icon-btn theme-btn" aria-label="切换明暗主题" onClick={ctx.setTheme}>
+              <Icon name={theme === 'dark' ? 'sun' : 'moon'} size={18}/>
+            </button>
+          </div>
+        </div>
+      </header>
+      {activeArea === 'read' && <div className="reading-progress" aria-hidden="true"><ProgressBar/></div>}
+      {(route.area === 'docs' || route.area === 'index') && <DocsScene ctx={ctx} type={route.slug}/>}
+      {route.area === 'read' && <ReaderScene ctx={ctx} slug={route.slug || readTarget}/>}
+      {route.area === 'source' && <SourceScene ctx={ctx}/>}
+      {(route.area === 'graph' || route.area === 'structure') && <GraphScene ctx={ctx}/>}
+	      {peek && <PeekBox ctx={ctx} citeId={peek.citeId}/>}
+	      <SearchModal ctx={ctx}/>
+	    </div>
+	    </AppContext.Provider>
+	  )
 	}
+
+	const sessionStorageScroll = new Map()
+
+	function ProgressBar() {
+	  const [pct, setPct] = useState(0)
+	  useEffect(() => {
+	    const onScroll = () => {
+	      const len = document.documentElement.scrollHeight - innerHeight
+	      setPct(len > 0 ? Math.min(100, Math.max(0, scrollY / len * 100)) : 100)
+	    }
+	    addEventListener('scroll', onScroll, { passive: true })
+	    onScroll()
+	    return () => removeEventListener('scroll', onScroll)
+	  }, [])
+	  return <div className="reading-progress-bar" style={{ width: pct + '%' }}/>
+	}
+
+	createRoot(document.getElementById('root')).render(<App/>)
 ~@
 
-<< 目录交互 >>= @
-	function cover() {
-	  if (last && last !== pages[0]) {
-	    const a = $('#start')
-	    a.href = last.url
-	    a.firstChild.textContent = '继续阅读 '
-	    a.title = last.title
-	  }
-	  const heads = all('.toc h3').filter(h => h.nextElementSibling?.matches('a'))
-	  const compact = $('#compact')
-	  const sync = () => {
-	    const show = heads.every(h => h.nextElementSibling?.hidden)
-	    compact.textContent = show ? '展开全部 ＋' : '折叠全部 −'
-	  }
-	  function fold(h, hide) {
-	    for (let a = h.nextElementSibling; a?.matches('a'); a = a.nextElementSibling) a.hidden = hide
-	    $('button', h).setAttribute('aria-expanded', String(!hide))
-	    sync()
-	  }
-	  for (const h of heads) {
-	    if (!h.nextElementSibling?.matches('a')) continue
-	    const b = button('', () => fold(h, !h.nextElementSibling.hidden))
-	    b.append(...h.childNodes)
-	    h.append(b)
-	    b.setAttribute('aria-expanded','true')
-	  }
-	  const groups = heads.filter(h => $('button', h))
-	  if (!groups.length) compact.hidden = true
-	  compact.onclick = () => {
-	    const hide = groups.some(h => !h.nextElementSibling.hidden)
-	    for (const h of groups) fold(h, hide)
-	    compact.textContent = hide ? '展开全部 ＋' : '折叠全部 −'
-	  }
-	}
+定位 `useEffect` 只依赖拼好的 `routeKey`（页签、篇标识、锚点 `at` 三者）和 `model`：watch 热更新替换 `data` 时，读者停留的页签与滚动位置原样不动；换篇或带新 `at` 跳转时才会触发揭示折叠目标与滚动。清理函数里 `alive` 标志与两个 timer 一起收掉，快速连续点击链接时，旧链接的延迟滚动不会把读者从新目标旁边拽走。
+
+`ProgressBar` 单独做成组件，滚动只更新那根 2px 进度条的 `style.width`，不让整个 `App` 跟着每次 scroll 事件重渲染。
+
+`main.jsx` 把这些 chunk 按顺序接起来：常量表与辅助函数在前，`App` 组件在后，最后一行挂载。
+
+file<jsx> main @
+	<< 入口与状态 >>
+	<< 应用外壳 >>
 ~@
-
-<< 知识与视图交互 >>= @
-	function initKnowledgeReading() {
-	  const bar = $('.view-bar')
-	  if (bar) {
-	    const sel = $('.view-select',bar), panel = $('.preferences',bar)
-	    const local = key + '.view.' + library.title
-	    const labels = new Map([['prose','散文'],['chunk','程序块'],...notes.map(n => [n.type,n.label])])
-	    const controls = new Map(), units = []
-	    const register = (card, type, head, body) => {
-	      const chunk = type === 'chunk' && card.matches('.chunk')
-	      const prose = card === body
-	      const details = $('.note-fold',card)
-	      const summary = element('div','', 'reading-summary')
-	      summary.hidden = true
-	      const text = body.textContent.trim().replace(/\s+/g,' ')
-	      summary.textContent = text.slice(0,96) + (text.length > 96 ? '…' : '')
-	      const toggle = chunk ? $('figcaption button:last-child',card) : button('',null,'note-toggle')
-	      if (prose) card.after(summary, toggle)
-	      else {
-	        head.after(summary)
-	        if (!chunk) head.append(toggle)
-	      }
-	      const apply = mode => {
-	        const fold = mode === 'fold' || mode === 'summary'
-	        if (details) details.open = mode === 'show'
-	        if (prose || chunk) body.hidden = fold
-	        else card.classList.toggle('view-fold',fold)
-	        if (chunk && $('.more',card)) $('.more',card).hidden = fold
-	        summary.hidden = mode !== 'summary'
-	        toggle.hidden = prose && !fold
-	        toggle.textContent = fold ? (prose ? '展开段落' : '展开') : '收起'
-	        toggle.setAttribute('aria-expanded', String(!fold))
-	      }
-	      toggle.onclick = () => apply(toggle.getAttribute('aria-expanded') === 'true' ? 'fold' : 'show')
-	      card.reveal = () => apply('show')
-	      units.push({type,apply})
-	    }
-	    for (const card of all('article.note',main)) {
-	      register(card,card.dataset.noteType,$('.note-head',card),$('.note-body',card))
-	      const idx = Number(card.id.slice(2))
-	      $('.note-head',card).append(link('关系图',graph(chunks.length + idx),'note-graph'))
-	    }
-	    for (const card of all('.chunk',main)) register(card,'chunk',$('figcaption',card),$('pre',card))
-	    for (const marker of all('main > .passage')) {
-	      const el = marker.nextElementSibling
-	      if (el && !el.matches('h1,h2,h3,h4,h5,h6,.passage')) register(el,'prose',null,el)
-	    }
-
-	    const apply = overrides => {
-	      const rules = views[sel.value]?.[1] || []
-	      const modes = new Map(rules.filter(([,m]) => m !== 'index'))
-	      for (const [type,control] of controls) {
-	        control.value = overrides[type] || ''
-	        if (control.value) modes.set(type,control.value)
-	      }
-	      for (const {type,apply} of units) apply(modes.get(type) || '')
-	      pref(local, JSON.stringify([views[sel.value]?.[0] || '',overrides]))
-	    }
-	    for (const [type,label] of labels) {
-	      const row = element('label',label)
-	      const control = element('select')
-	      control.dataset.type = type
-	      for (const [value,name] of [['','随视图'],['show','展开'],['summary','摘要'],['fold','收起']])
-	        control.add(new Option(name,value))
-	      control.onchange = () => apply(Object.fromEntries([...controls].map(([k,v]) => [k,v.value])))
-	      controls.set(type,control)
-	      row.append(control)
-	      panel.append(row)
-	    }
-	    const reset = () => { sel.value = ''; apply({}) }
-	    sel.onchange = () => apply({})
-	    bar.append(button('恢复原稿',reset,'reset-view'))
-	    bar.hidden = false
-	    try {
-	      const [name,overrides] = JSON.parse(pref(local) || '["",{}]')
-	      const idx = views.findIndex(v => v[0] === name)
-	      sel.value = idx < 0 ? '' : String(idx)
-	      apply(overrides)
-	    } catch { reset() }
-	  }
-	  // 2. 就地查看知识并回原段：数据已在本地 library.js，file:// 断网下也不发请求。
-	  let peekSource = null
-	  function closePeek(restoreFocus) {
-	    const old = $('#peek')
-	    if (old) old.remove()
-	    const src = peekSource
-	    peekSource = null
-	    if (restoreFocus && src && src.isConnected) src.focus()
-	  }
-	  function openPeek(anchor, ni) {
-	    const n = notes[ni]
-	    if (!n) return
-	    closePeek(false)
-	    peekSource = anchor
-	    const box = element('aside', null, 'peek')
-	    box.id = 'peek'
-	    box.setAttribute('role', 'dialog')
-	    box.setAttribute('aria-label', '就地查看知识')
-	    const head = element('div', null, 'peek-head')
-	    head.append(element('span', n.label || n.type, 'note-badge'), element('strong', n.title))
-	    const close = button('×', () => closePeek(true), 'peek-close')
-	    close.setAttribute('aria-label', '关闭就地查看')
-	    head.append(close)
-	    box.append(head)
-	    if (n.text.trim()) box.append(element('p', n.text, 'peek-body'))
-	    const actions = element('div', null, 'peek-actions')
-	    actions.append(link('打开完整位置 ↗', n.url, 'peek-open'))
-	    actions.append(button('回到原段', () => {
-	      closePeek(false)
-	      anchor.scrollIntoView({block: 'center'})
-	      anchor.classList.add('ref-flash')
-	      setTimeout(() => anchor.classList.remove('ref-flash'), 1500)
-	      anchor.focus({preventScroll: true})
-	    }, 'peek-back'))
-	    box.append(actions)
-	    document.body.append(box)
-	    close.focus()
-	  }
-	  main.addEventListener('click', e => {
-	    if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button !== 0) return
-	    const a = e.target.closest('a.kref-note')
-	    if (!a) return
-	    const m = /#n-(\d+)$/.exec(a.hash || '')
-	    if (!m) return
-	    const ni = Number(m[1])
-	    if (!notes[ni]) return
-	    e.preventDefault()
-	    openPeek(a, ni)
-	  })
-	  document.addEventListener('keydown', e => {
-	    if (e.key === 'Escape' && $('#peek')) closePeek(true)
-	  })
-	  addEventListener('hashchange', () => closePeek(false))
-
-	  for (const panel of all('.task-panel')) {
-	    const rows = all('.task-item',panel)
-	    const tf = $('.task-filter',panel)
-	    const filters = new Map()
-	    const values = rows.map(row => new Map(all('.note-field',row).map(el => [el.dataset.field,el.dataset.value])))
-	    const update = () => {
-	      const open = tf?.getAttribute('aria-pressed') === 'true'
-	      rows.forEach((row,i) => {
-	        row.hidden = (open && row.dataset.taskDone !== '0') ||
-	          [...filters].some(([k,s]) => s.value && s.value !== values[i].get(k))
-	      })
-	    }
-	    for (const [k,label] of library.fields) {
-	      const options = new Set(values.map(v => v.get(k)).filter(Boolean))
-	      if (!options.size) continue
-	      const control = element('select')
-	      control.setAttribute('aria-label',label)
-	      control.add(new Option(label + ' · 全部',''))
-	      for (const value of options) control.add(new Option(value,value))
-	      filters.set(k,control)
-	      control.onchange = update
-	      $('.task-panel-head',panel).append(control)
-	    }
-	    if (tf) {
-	      tf.hidden = false
-	      tf.onclick = () => {
-	        const on = tf.getAttribute('aria-pressed') !== 'true'
-	        tf.setAttribute('aria-pressed',String(on))
-	        tf.textContent = on ? '显示全部' : '只看未完成'
-	        update()
-	      }
-	    }
-	  }
-	}
-~@
-
-## 阅读器记住什么
-
-上面的 `<< 知识与视图交互 >>` 只加阅读状态，不碰书稿，也不发网络请求：
-
-- 切换读法时，先取作者的 `view`，再覆盖读者调过的类型。保存视图名可以容许作者重排预设。书名和站点目录共同区分不同书的偏好。恢复原稿时一并清空覆盖项。
-- 就地查看：点击 `a.kref-note` 时用本地 `library.notes` 里的文字临时建一个浮层，正文用 `textContent` 写入，断网与 `file://` 下都不发 `fetch`。「回到原段」关掉浮层、滚回并短暂高亮原引用链接；`Escape` 关闭并把焦点还给它；命中折叠目标时 `locate` 会顺带展开祖先 `details` 并清掉 `.view-fold`。
-- 筛选索引时，字段值和勾选情况都来自原稿。「只看未完成」只收至少还有一个空框的条目。没有清单的条目不参与进度统计。测试运行记录另列版本和环境。

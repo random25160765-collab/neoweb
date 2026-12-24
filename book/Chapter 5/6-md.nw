@@ -1,14 +1,12 @@
 # 第二个出口：Markdown
 
-同一份源，除了排成网页，还要能搬出去一份文字版：交给别的编辑器，交给 issue，交给一个不想开浏览器的评审。v2 有这条路，v3 重写时丢了，这一篇接回来。
+同一份源，除了排进阅读器 App，还要能搬出去一份文字版：交给别的编辑器，交给 issue，交给一个不想开浏览器的评审。v2 有这条路，v3 重写时丢了，这一篇接回来。
 
-它不把 HTML 反着转回去。HTML 那一侧为了排版做过很多加工：着色、锚点、卡片、两棵树，这些在 markdown 里都是噪音。这一篇走的是另一条路径：散文照原文抄，块展开成围栏，接线也展开成围栏，知识块用引用段保留标题、字段和正文，块后列出关联对象与出处。
-
-所以 markdown 版没有公式渲染，没有 dot 图，也没有语义着色。理由与省事无关：它本来就是源稿形态，拿到这份 markdown 的人要读的是作者写了什么，而不是浏览器把它画成了什么。
+它不依赖阅读器前端：散文照原文抄，块展开成围栏，接线也展开成围栏，知识块用引用段保留标题、字段和正文，块后列出关联对象与出处。阅读器里由浏览器现场做的公式排版、代码着色、点阵图，在这条出口里仍是源稿原文——拿到这份 markdown 的人要读的是作者写了什么。
 
 ## 一、布局：镜像书，不镜像站点
 
-网页版把页铺平在根目录：`1-types.html`、`3-parse.html`，这样的 URL 是给人念的。markdown 版不这样做：它把书的目录原样搬过来，`Chapter 3/1-types.md`、`Chapter 5/2-render.md`。
+阅读器 App 把所有篇放在同一个 `index.html` 里，用 hash 路由换篇；markdown 版把书的目录原样搬过来，`Chapter 3/1-types.md`、`Chapter 5/2-render.md`，每篇一个文件。
 
 这样一眼能看出文件属于哪一章，也方便整章整章地搬走。路径从源路径来：剥掉开头的 `book/`，后缀换成 `.md`，其余一概不动。
 
@@ -47,13 +45,11 @@
 	}
 
 	// 相对链接：逐段对齐公共前缀，from 这边多出的每段退一级，to 的剩余段顺路下去。
-	// 目录一深，链接就得讲相对路径——这是 markdown 与 HTML 最不一样的地方：
-	// HTML 里所有页都在根上，markdown 里每页都在自己的章目录里。
 	string md_rel(const string& from_dir, const string& to) {
 		vector<string> a = path_parts(from_dir);
 		vector<string> b = path_parts(to);
 		size_t i = 0;
-		while (i < a.size() && i + 1 < b.size() && a[i] == b[i]) ++i;   // 最后一段是文件名，不参与对齐
+		while (i < a.size() && i + 1 < b.size() && a[i] == b[i]) ++i;
 		string out;
 		for (size_t k = i; k < a.size(); ++k) out += "../";
 		for (size_t k = i; k < b.size(); ++k) out += (k > i ? "/" : "") + b[k];
@@ -61,24 +57,35 @@
 	}
 ~@
 
-## 二、一页
+## 二、一篇 markdown
 
-一页 markdown = 散文原样 + 块成围栏 + 页脚一条导航。
+一篇 markdown = 散文原样 + 块成围栏 + 页脚一条导航。
 
-块的头一行写成 `#### << 名字 >>`：不加这一行，读者只看到一段代码，不知道它在源里叫什么；而名字是这份文档里唯一能跨页对齐的坐标。
+块的头一行写成 `#### << 名字 >>`：不加这一行，读者只看到一段代码，不知道它在源里叫什么；而名字是这份文档里唯一能跨文件对齐的坐标。
 
-围栏的语言标记从产物路径推：`tangle/parse.cpp` 就给 `cpp`。给对了，GitHub 与多数编辑器都会着色；给错了也不要紧，最坏是不上色。
+围栏的语言标记直接从 `chunk_homes` 查产物路径再交给 `lang_of`：`tangle/parse.cpp` 就给 `cpp`。以前这一步借道页面渲染的 `Ctx`，前端全渲染之后 `Ctx` 已经撤掉，markdown 自己查一次表就够了，两个出口不互相牵连。
+
+`note_cites` 也同理：从 `doc.cites` 里筛出指向 note 的引用按下标归组，几行循环就够，不必拉一张全书的页面地址表。
 
 << md 的一页 >>= @
 	string md_page(const Document& doc, const Book& book, const string& src) {
 		string rel = md_path(src);
 		string dir = dir_of(rel);
-		Ctx ctx = make_ctx(doc, book, src);
+		auto homes = chunk_homes(doc);
+		map<size_t, vector<size_t>> note_cites;
+		for (size_t k = 0; k < doc.cites.size(); ++k) {
+			const Cite& c = doc.cites[k];
+			if (c.target_kind != "note") continue;
+			size_t t = cite_target(doc, c);
+			if (t != SIZE_MAX) note_cites[t].push_back(k);
+		}
 		std::ostringstream out;
 		for (const Piece& p : read_source(doc, src)) {
 			if (p.kind == Piece::Chunk) {
 				const Chunk& c = doc.chunks[p.idx];
-				out << "#### `<< " << c.name << " >>`\n\n`````" << chunk_lang(ctx, p.idx) << "\n";
+				auto hi = homes.find(p.idx);
+				string lang = (hi == homes.end() || hi->second.empty()) ? string() : lang_of(hi->second.front());
+				out << "#### `<< " << c.name << " >>`\n\n`````" << lang << "\n";
 				for (const Line& ln : c.lines) {
 					if (ln.kind == Line::Inst)
 						out << ln.indent << "<< " << ln.name << " >>";
@@ -119,8 +126,8 @@
 					out << "- " << rel << (from ? " → " : " ← ") << (note ? "`[[ " : "`<< ")
 					    << name << (note ? " ]]`" : " >>`") << "（见 <" << md_rel(dir, md_path(path)) << ">）\n";
 				}
-				auto nc = ctx.note_cites.find(p.idx);
-				if (nc != ctx.note_cites.end()) {
+				auto nc = note_cites.find(p.idx);
+				if (nc != note_cites.end()) {
 					out << "- 正文引用（回到引用位置所在篇）：";
 					for (size_t j = 0; j < nc->second.size(); ++j) {
 						const Cite& c = doc.cites[nc->second[j]];
@@ -156,7 +163,7 @@
 
 目录页在根上：部名成小标题，篇名成条目。链接是相对根目录的，所以直接写 `Chapter 3/1-types.md`，不必过 `md_rel`。
 
-铺开时每篇先建自己的目录，再写文件：`Chapter 3/1-types.md` 要落到 `Chapter 3/` 下，这个目录得先存在。
+铺开时每篇先建自己的目录，再写文件：`Chapter 3/1-types.md` 要落到 `Chapter 3/` 下，这个目录得先存在。公开入口 `weave_md` 排在 `匿名收尾` 之后，调用匿名段里的 `md_index` 与 `md_page`。
 
 << md 铺开 >>= @
 	// 部可以嵌套，标题层级跟着深度走；散篇没有部名，就只剩列表项。
@@ -176,7 +183,9 @@
 		md_index_parts(out, book.parts, 2);
 		return out.str();
 	}
+~@
 
+<< 导出 markdown >>= @
 	// 铺开 markdown 版：镜像目录、每篇一个文件、最后补目录页。
 	int weave_md(const Document& doc, const Book& book, const string& outdir) {
 		if (book.parts.empty()) throw Error(doc.main_file, 0, "目录是空的：没有一篇可写");
@@ -198,7 +207,7 @@
 
 `md_path` 尽量保留目录。去掉 `book/` 前缀后，两条路径仍有可能指向同一个文件，所以写盘前还要查一次重名，早报比晚覆盖好。
 
-两个后端共用 `read_source` 与 `Piece`，不共用 `page_shell`：一个要的是一份能双击打开的 HTML，另一个要的是一份能贴进 issue 的文本。共用越少，两边的规矩越不会互相干扰。
+两个后端共用 `read_source` 与 `Piece`：一个把切片序列化成 JSON 交给浏览器里的阅读器，一个把切片写成 `.md` 文件。共用的是“原稿怎么切”，不共用“排版成什么标签”。
 
 ## 四、命令行
 
@@ -208,11 +217,11 @@
 nw weave --markdown -o /tmp/md 篇...
 ```
 
-默认仍然是 HTML。markdown 做成开关而不是另一个子命令，是因为两条路的输入完全一样（同一份源，同一本从 AST 里长出来的书），差别只在出口；拆成两个子命令，`-o` 与篇的列表都得各写一遍。
+默认出阅读器 App（单文件 `index.html`）。markdown 做成开关而不是另一个子命令，是因为两条路的输入完全一样（同一份源，同一本从 AST 里长出来的书），差别只在出口。
 
-`make web` 生成整站。要同时拿到 Markdown，再跑一个目标。
+`make web` 生成阅读器单文件。要同时拿到 Markdown，再跑一个目标。
 
 ```
-make web                             # weave/*.html
+make web                             # weave/index.html（单文件阅读 App）
 make md                              # weave-md/**/*.md
 ```

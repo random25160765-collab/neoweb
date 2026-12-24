@@ -1,703 +1,424 @@
-# 一页书
+# 阅读器数据与铺开
 
-四个部件都在了：散文能变 HTML，块能成卡片，目录能读，身份能算。这一篇把它们接上，让 `weave` 真的写出文件。
+这一篇把整本书编成一份给 React 阅读器的 JSON，再把它和阅读器的脚本、样式一起封进单个 `index.html`。
 
-接线添十一个名字：`<< 站点 >>`、`<< 阅读索引 >>`、`<< 左栏 >>`、`<< 上下章 >>`、`<< 目录页 >>`、`<< 一页 >>`、`<< 树的零件 >>`、`<< 命名空间树 >>`、`<< 文件树 >>`、`<< 两棵树 >>`、`<< 铺开 >>`。前面十个都是拼字符串，最后一个才写盘。
+为什么数据由 C++ 出，而不是让浏览器去读 `.nw` 原文件？因为 `Piece` 的切片、实例的命名空间解析、note 正文的 Callout 剥离、tangle 产物的逐行展开与溯源，编译器里已经有唯一一份正确实现。阅读器不该在 JavaScript 里再造半份解析器。反过来，**标签怎么画、卡片怎么折、代码怎么染色、公式怎么排**，C++ 一概不碰——那些交给 React、`markdown-it`、highlight.js 与 KaTeX。
 
-## 一、两张表
+## 一、边界
 
-`chunk_html` 需要两样东西：这一块落在哪些产物（显示在卡片右上角），它链到哪个锚点（实例行要变成链接）。两样都要从整本书搜集，每页只能换个相对位置来看；而链接那一样还有个细节：同页的锚点是 `#c-3`，跨页是 `1-types.html#c-3`。
+`匿名收尾` 把 `1-markdown` 打开的匿名命名空间关上。`weave.cpp` 的装配清单固定它排在 `阅读器数据` 之后、公开入口（`目录展开`、`导出 markdown`、`铺开`）之前。
 
-所以表里存的是块在哪一页、第几号，前缀在渲染当前页时再加。
-
-<< 站点 >>= @
-	// 一本书共用四张表：块落在哪些产物、块在哪一页第几号、块定义在哪、块被引用几次。
-	// 锚点前缀按当前页现加：同页 #c-n，跨页 页名#c-n。
-	Ctx make_ctx(const Document& doc, const Book& book, const string& here) {
-		Ctx ctx;
-		ctx.homes = chunk_homes(doc);
-		set<string> listed(book.order.begin(), book.order.end());
-		map<string, vector<size_t>> by_src;
-		for (size_t i = 0; i < doc.chunks.size(); ++i)
-			by_src[doc.chunks[i].src_file].push_back(i);
-		for (const auto& kv : by_src) {
-			if (!listed.count(kv.first)) continue;   // 没进目录的篇不产页：链过去只会 404
-			string page = slug(kv.first);
-			for (size_t k = 0; k < kv.second.size(); ++k) {
-				string anchor = "#c-" + std::to_string(k + 1);
-				ctx.href[kv.second[k]] = page == here ? anchor : page + ".html" + anchor;
-			}
-		}
-		// 定义位置与被引用次数也是整本书范围，一遍算齐。
-		// 引用计数不去重：同一块在两处被引两次，读者想知道的就是两次。
-		auto count = [&](const string& name, const vector<string>& ns, const string& file, int line) {
-			try {
-				ctx.uses[resolve(doc, name, ns, file, line)] += 1;
-			} catch (Error&) {
-			}
-		};
-		for (size_t i = 0; i < doc.chunks.size(); ++i) {
-			const Chunk& c = doc.chunks[i];
-			ctx.where[i] = slug(c.src_file) + " 第 " + std::to_string(c.line) + " 行";
-			for (const Line& ln : c.lines)
-				if (ln.kind == Line::Inst) count(ln.name, ln.ns, c.src_file, ln.no);
-		}
-		for (const auto& kv : doc.files)
-			for (const Inst& in : kv.second.body) count(in.name, in.ns, in.file, in.line);
-
-		// 知识侧的四张表：note 锚点、指向 note/chunk 的正文引用、note↔chunk 的显式关系。
-		ctx.here = here;
-		for (size_t i = 0; i < doc.notes.size(); ++i) {
-			const Note& n = doc.notes[i];
-			if (!listed.count(n.src_file)) continue;   // 未收录篇不产页，不链过去
-			string anchor = "#n-" + std::to_string(i);
-			ctx.note_href[i] = slug(n.src_file) == here ? anchor : slug(n.src_file) + ".html" + anchor;
-		}
-		for (size_t i = 0; i < doc.cites.size(); ++i) {
-			const Cite& c = doc.cites[i];
-			size_t tgt = cite_target(doc, c);
-			if (tgt == SIZE_MAX) continue;
-			if (c.target_kind == "note") ctx.note_cites[tgt].push_back(i);
-			else ctx.chunk_cites[tgt].push_back(i);
-		}
-		for (const Relation& r : doc.relations) {
-			string rl = r.rel == "->" ? "解释 / 关联" : r.rel;
-			auto rt = doc.relation_types.find(r.rel);
-			if (rt != doc.relation_types.end()) rl = rt->second.label;
-			if (r.src_note && !r.dst_note) {
-				size_t s = relation_end(doc, r.src, r.src_ns, true, r.file);
-				size_t d = relation_end(doc, r.dst, r.dst_ns, false, r.file);
-				if (s != SIZE_MAX && d != SIZE_MAX) ctx.chunk_in[d].push_back({s, rl});
-			}
-		}
-		return ctx;
-	}
+<< 匿名收尾 >>= @
+	}  // namespace
 ~@
 
-序号是这样来的：同一篇的块在 `chunks` 里仍按行号排（`merge` 按传入顺序接，篇内按解析顺序追加），所以第 k 个就是第 k 号，不必再排一次。真要排，就等于承认前面那句话不成立；哪天它不成立了，这里会静默错位，所以这一条既写在注释里，也写在这里。
+## 二、阅读器数据
 
-## 二、左栏
+JSON 全部按字段名组织，不再像早期 `library.js` 那样把字段塞进位置数组——位置数组省下的几个字节，换来的是前端每次加一个字段都要四处数下标。
 
-左栏是整本书的目录，每篇正文旁边都有。它只做三件事：部名分段，篇名成行，当前篇加重。部可以嵌套，所以它是一个递归。正文导航按先序铺平，同一部里的散篇与子部交错时，散篇也保留自己的位置。
+载荷分几块：
 
-<< 左栏 >>= @
-	// 左栏：部 → 篇，当前篇加重。名字来自各篇自己的 `# 标题`，不来自书。
-	// 递归时保持篇与子部在清单里的次序。
-	string nav_parts(const vector<Part>& parts, const string& here) {
-		std::ostringstream out;
-		for (const Part& p : parts) {
-			if (!p.title.empty()) out << "<div class=\"part\">" << html_escape(p.title) << "</div>";
-			for (const string& f : p.files) {
-				string s = slug(f);
-				out << "<a" << (s == here ? " class=\"here\"" : "") << " href=\"" << html_escape(s)
-				    << ".html\">" << html_escape(page_title(f)) << "</a>";
-			}
-			if (!p.kids.empty()) out << nav_parts(p.kids, here);
-		}
-		return out.str();
-	}
+- `title` / `revision`：书名与当前版本号；
+- `vocab` / `fieldTypes` / `relationTypes` / `review`：作者声明的词汇表、字段标签、关系标签与复核关系名；
+- `parts` / `essays` / `pages`：目录树与按先序排的篇列表；每篇的 `pieces` 是 `Prose` / `Chunk` / `Wire` / `Note` 四种片，散文与接线存原文行，块与知识块用下标指向全局表，避免在图预览与索引里各存一份副本；
+- `chunks` / `notes`：每个块带逐行的 `kind`（`code`/`inst`）、缩进、实例目标、源行号、产物归属、反向父块 `parents`；每张知识卡带类型标签、字段、正文行（正文第 `i` 行对应源行 `bodyBegin + i`）与唯一稳定锚点 `anchor`（沿用 `block-<id>`、`note-<名>`、`n-<idx>` 三级规则）；
+- `cites` / `relations`：引用记录保留原稿字节列 `col` 与 `token`，前端据此在原行从右往左把引用换成占位符再交 markdown-it——`*[[名字]]` 不会被当成强调吃掉，这条规则从 C++ 搬到了前端同一处；关系两端已由编译器解析成下标；
+- `files`：用 `file_lines` 展开每个落盘产物，带每行的 `(chunk 下标, 源行号, 文本)`。预览共用的二十万步展开预算仍然保留：阅读器只花这一份额度，真编译程序走 `nw tangle`，不受预览限制；
+- `views` / `asserts`：阅读预设与结构断言原样交给前端；
+- `records` / `hasRecords`：测试记录按 `(版本, 环境)` 倒序去重，保留每个环境最新的一条；`current` 表示与当前 `--revision` 相符，`state` 与 `label` 沿用「本版 / 版本未核对 / 版本不符 · 已过期」三分法。它们是纯数据，前端一律用文本节点渲染，TSV 里写 `<script>` 也只会显示成文字。
 
-	string nav_html(const Book& book, const string& here) {
-		std::ostringstream out;
-		if (!book.title.empty())
-			out << "<a class=\"title\" href=\"index.html\">" << html_escape(book.title) << "</a>";
-		out << nav_parts(book.parts, here);
-		return out.str();
-	}
-~@
-
-这里没有做"生成一次导航、各页复用"的优化。导航里有一处随页而变（哪一个 `a` 带 `here`），要么每页生成一次，要么生成一次再替换；前者不过是几十次字符串拼接，后者会留下一个不容易察觉的 bug。
-
-## 三、上下章
-
-<< 上下章 >>= @
-	// 上下章：两头留空。第一篇没有"上一篇"、最后一篇没有"下一篇"——
-	// 空着比画一个灰按钮诚实。
-	string pager_html(const Book& book, const string& here) {
-		std::ostringstream out;
-		for (size_t i = 0; i < book.order.size(); ++i) {
-			if (slug(book.order[i]) != here) continue;
-			out << "<div class=\"pager\">";
-			if (i > 0) {
-				const string& prev = book.order[i - 1];
-				out << "<a href=\"" << html_escape(slug(prev)) << ".html\">← "
-				    << html_escape(page_title(prev)) << "</a>";
-			} else {
-				out << "<span></span>";
-			}
-			if (i + 1 < book.order.size()) {
-				const string& next = book.order[i + 1];
-				out << "<a href=\"" << html_escape(slug(next)) << ".html\">"
-				    << html_escape(page_title(next)) << " →</a>";
-			} else {
-				out << "<span></span>";
-			}
-			out << "</div>\n";
-			break;
-		}
-		return out.str();
-	}
-~@
-
-那个空 `<span>` 不是占位的把戏：`justify-content: space-between` 需要两个格子，少一个，下一篇就会滑到左边，读者会以为那是上一篇。
-
-## 四、目录页
-
-整本书还要有一个入口页：按部列出所有篇。它不是首页文章，是一张索引，所以不带当前篇高亮（没有哪一篇算当前），也不带上下章。部嵌套时沿清单递归，先后与“下一篇”相同。部和篇各有一套编号，翻到任意一篇，可以用页首的篇号查回卷首。
-
-<< 目录页 >>= @
-	// 有标题的 part 是目录中的一节。散篇和嵌套的部保持出现顺序。
-	void contents(std::ostringstream& out, const vector<Part>& parts, size_t& n, size_t& group) {
-		for (const auto& p : parts) {
-			if (!p.title.empty()) {
-				++group;
-				out << "<h3><small>" << (group < 10 ? "0" : "") << group << "</small>"
-				    << html_escape(p.title) << "</h3>";
-			}
-			for (const auto& src : p.files) {
-				++n;
-				out << "<a class=\"chapter\" href=\"" << slug(src) << ".html\"><small>"
-				    << (n < 10 ? "0" : "") << n << "</small><span>" << html_escape(page_title(src))
-				    << "</span><i>↗</i></a>";
-			}
-			contents(out, p.kids, n, group);
-		}
-	}
-
-	// 清单格式与领域无关。没有声明索引的旧稿，按原稿里确实有清单的类型分组。
-	bool check_item(const string& t) {
-		return (has_prefix(t, "- [") || has_prefix(t, "* [")) && t.size() >= 5 &&
-		       t[4] == ']' && (t[3] == 'x' || t[3] == 'X' || t[3] == ' ');
-	}
-
-	map<string, string> catalogs_of(const Document& doc) {
-		set<string> requested;
-		for (const auto& view : doc.views)
-			for (const auto& rule : view.rules)
-				if (rule.mode == "index") requested.insert(rule.key);
-		map<string, string> labels;
-		for (size_t i = 0; i < doc.notes.size(); ++i) {
-			const string& type = doc.notes[i].type;
-			if (requested.empty()) {
-				auto body = note_body(doc, i);
-				if (std::none_of(body.begin(), body.end(), [](const string& s) { return check_item(trim(s)); })) continue;
-			} else if (!requested.count(type)) continue;
-			labels[type] = doc.vocab.count(type) ? doc.vocab.at(type).label : type;
-		}
-		return labels;
-	}
-	// 作者在 view 中声明索引，条目、清单和字段都来自原稿。
-	string catalog_html(const Document& doc, const Ctx& ctx, const string& type) {
-		vector<size_t> tasks;
-		for (size_t i = 0; i < doc.notes.size(); ++i)
-			if (doc.notes[i].type == type) tasks.push_back(i);
-		if (tasks.empty()) return string();
-		size_t open_n = 0, unknown = 0;
-		vector<string> rows;
-		for (size_t idx : tasks) {
-			const Note& n = doc.notes[idx];
-			vector<string> body = note_body(doc, idx);
-			vector<string> checks;
-			int ncheck = 0, ndone = 0;
-			for (const string& raw : body) {
-				string t = trim(raw);
-				if (!check_item(t)) continue;
-				bool done = t.size() > 4 && (t[3] == 'x' || t[3] == 'X');
-				++ncheck;
-				if (done) ++ndone;
-				string label = t.size() > 5 ? trim(t.substr(5)) : string();
-				checks.push_back((done ? "[x] " : "[ ] ") + label);
-			}
-			bool all_done = ncheck > 0 && ncheck == ndone;
-			if (!ncheck) ++unknown;
-			else if (!all_done) ++open_n;
-			auto h = ctx.note_href.find(idx);
-			string href = h != ctx.note_href.end() ? h->second : "";
-			std::ostringstream item;
-			item << "<li class=\"task-item\" data-task-done=\"" << (!ncheck ? "unknown" : all_done ? "1" : "0") << "\">"
-			     << "<div class=\"task-item-head\"><span class=\"task-state\">" << (!ncheck ? "" : all_done ? "[x]" : "[ ]")
-			     << "</span> <strong>" << html_escape(n.title) << "</strong></div>" << note_fields(doc, n);
-			item << note_records(doc, idx);
-			for (const string& c : checks)
-				item << "<div class=\"task-check\">" << html_escape(c) << "</div>";
-			item << "<div class=\"task-meta\">";
-			if (!href.empty())
-				item << "<a href=\"" << html_escape(href) << "\">出处与反查：第 " << n.line << " 行 ↗</a>";
-			auto nc = ctx.note_cites.find(idx);
-			size_t nback = nc == ctx.note_cites.end() ? 0 : nc->second.size();
-			item << "<span>正文引用 " << nback << " 处</span></div></li>";
-			rows.push_back(item.str());
-		}
-		std::ostringstream out;
-		string label = doc.vocab.count(type) ? doc.vocab.at(type).label : type;
-		out << "<section id=\"" << html_escape(type) << "-list\" class=\"task-panel\"><div class=\"task-panel-head\"><div><h2>"
-		    << html_escape(label) << "</h2><p class=\"lead\">共 " << tasks.size() << " 条";
-		if (unknown < tasks.size()) out << " · 清单未完成 " << open_n << " 条 · 无清单 " << unknown << " 条";
-		out << "</p></div>";
-		if (unknown < tasks.size()) out << "<button type=\"button\" class=\"task-filter\" hidden aria-pressed=\"false\">只看未完成</button>";
-		out << "</div>"
-		    << "<ul class=\"task-list\">";
-		for (const string& r : rows) out << r;
-		out << "</ul></section>";
-		return out.str();
-	}
-
-	string index_html(const Document& doc, const Book& book) {
-		std::ostringstream out;
-		string intro;
-		for (const auto& p : read_source(doc, book.order.front())) {
-			if (p.kind != Piece::Prose) break;
-			for (const auto& line : p.lines) {
-				auto text = trim(line);
-				if (text.empty() || text.front() == '#' || has_prefix(text, "%%")) continue;
-				if (!has_prefix(text, "```") && text.size() < 440) intro = text;
-				break;
-			}
-			break;
-		}
-		out << "<section class=\"cover\"><div class=\"preface\"><div class=\"eyebrow\">LITERATE PROGRAMMING</div>"
-		    << "<h1 class=\"" << (book.title.size() > 10 ? "long" : "") << "\">" << html_escape(book.title) << "</h1>";
-		if (!intro.empty()) out << "<p>" << html_escape(intro) << "</p>";
-		out << "<div class=\"actions\"><a class=\"primary\" id=\"start\" href=\"" << slug(book.order.front())
-		    << ".html\">开始阅读 <span>→</span></a><a href=\"source.html\">浏览源码 ↗</a></div></div>"
-		    << "<div class=\"plate\">" << COVER << "</div></section>";
-		size_t n = 0, group = 0;
-		out << "<section id=\"chapters\" class=\"catalog\"><div><div class=\"heading\"><h2>全书目录</h2>"
-		    << "<button id=\"compact\">折叠全部 −</button></div><div class=\"toc\">";
-		contents(out, book.parts, n, group);
-		out << "</div></div><div class=\"inventory\"><h2>书中索引</h2>"
-		    << "<a href=\"#chapters\" id=\"essay-count\"><span>篇章</span>" << n << "</a>"
-		    << "<a href=\"tree.html#ns\"><span>代码块</span>" << doc.chunks.size() << "</a>"
-		    << "<a href=\"source.html\"><span>产物文件</span>" << file_paths(doc).size() << "</a>";
-		auto catalogs = catalogs_of(doc);
-		for (const auto& kv : catalogs)
-			out << "<a href=\"catalog." << kv.first << ".html\"><span>" << html_escape(kv.second)
-			    << "</span>索引 ↗</a>";
-		out << "<a class=\"jump\" href=\"graph.html\">探索引用关系 <span>↗</span></a></div></section>";
-		Ctx ctx = make_ctx(doc, book, "index");
-		for (const auto& kv : catalogs) out << catalog_html(doc, ctx, kv.first);
-		out << "<p class=\"test-status\">测试记录 · ";
-		if (doc.results.empty()) out << "未提供";
-		else out << (doc.revision.empty() ? "未指定当前版本" : "当前版本 " + html_escape(doc.revision));
-		out << "。清单勾选和关联均不表示测试已通过。</p>";
-		return out.str();
-	}
-~@
-
-## 五、一页
-
-现在是正题：把一条 `Piece` 序列走完，四种片各走各的出口：散文交带引用回填的 `md_html_cites`，实现块交 `chunk_html`（下面带解释来源与引用反查），接线交 `wire_html`，知识卡交 `note_html`（正文只在这里出现一次，下面列显式关系与反查）。序号只给实现块加，知识卡的锚点用 `n-<notes 下标>`，天然和实现卡的 `c-<序号>` 分开。
-
-<< 一页 >>= @
-	// 一页 = 一条 Piece 序列走到底。序号在这里数：块在篇内的定义次序。
-	string page_html(const Document& doc, const Book& book, const string& src) {
-		string here = slug(src);
-		Ctx ctx = make_ctx(doc, book, here);
-		std::ostringstream body;
-		{
-			body << "<div class=\"view-bar\" hidden><label>阅读视图 <select class=\"view-select\" aria-label=\"阅读视图\">"
-			        "<option value=\"\">完整原稿</option>";
-			for (size_t i = 0; i < doc.views.size(); ++i)
-				body << "<option value=\"" << i << "\">" << html_escape(doc.views[i].name) << "</option>";
-			body << "</select></label><details class=\"preferences\"><summary>按类型调整</summary></details></div>\n";
-		}
-		size_t seq = 0;
-		for (const Piece& p : read_source(doc, src)) {
-			if (p.kind == Piece::Chunk) {
-				++seq;
-				body << chunk_html(doc, ctx, p.idx, seq);
-			} else if (p.kind == Piece::Wire) {
-				body << wire_html(doc, ctx, p);
-			} else if (p.kind == Piece::Note) {
-				body << note_html(doc, ctx, p.idx);
-			} else {
-				body << md_html_cites(doc, ctx, p.lines, p.first, SIZE_MAX, src);
-			}
-		}
-		body << pager_html(book, here);
-		return page_shell(page_title(src), nav_html(book, here), body.str());
-	}
-~@
-
-这一层只走一次原稿顺序。读者折起一段，仍能通过该段原有的地址找到它。索引从同一份记录再走一遍，只摘出字段、勾选项和出处。
-
-## 六、两棵树
-
-一本书有两个空间，读者需要两个入口。名字的空间由 `!! x::` 与块名里的 `::` 分出层级；盘上的空间是 `top` 往下挂的目录、产物文件，以及文件直接接上的块。前者回答这个项目有哪些部件，后者回答这一块会落进哪个文件。两套图放在同一页，是因为它们是同一件事的两个坐标；分成两页，读者就要记两个地址。
-
-树都是纯 HTML 的嵌套列表，折叠交给 `<details>`/`<summary>`：关掉脚本也能逐枝开合，打印出来是一棵缩进的树。脚本只补上全树筛选、批量展开和跨视图跳转。
-
-<< 树的零件 >>= @
-	// 树的壳：有孩子就折得起来，没有就是一行。两棵树共用同一个壳——
-	// 单个节点直接用原生 details，批量折叠交给阅读器。
-	// 有孩子的挂 `branch`：样式靠它把"组头"与"叶子"分开，不然整棵树像一列平铺的行。
-	string tree_shell(const string& head, const string& kids) {
-		if (kids.empty()) return "<li>" + head + "</li>\n";
-		return "<li class=\"branch\"><details open><summary>" + head + "</summary><ul class=\"tree\">" + kids +
-		       "</ul></details></li>\n";
-	}
-
-	// 一个块的写法：能链回正文就链，链不到（没进目录的篇）就只是一个灰名字。
-	// 名字后面那个 q- 号是它在整本书里的编号，两棵树靠它对上同一块。
-	// `shown` 是树里该印的那一截：命名空间树已经用节点表达了前缀，名字里再写一遍是重复。
-	string block_label(const Document& doc, const Ctx& ctx, size_t idx, const string& shown) {
-		string label = "&lt;&lt; " + html_escape(shown) + " &gt;&gt;";
-		auto h = ctx.href.find(idx);
-		if (h != ctx.href.end() && !h->second.empty())
-			return "<a href=\"" + html_escape(h->second) + "\" title=\"" +
-			       html_escape(chunk_tip(doc, ctx, idx)) + "\">" + label + "</a>";
-		return "<span class=\"block\">" + label + "</span>";
-	}
-
-	string block_label(const Document& doc, const Ctx& ctx, size_t idx) {
-		return block_label(doc, ctx, idx, doc.chunks[idx].name);
-	}
-
-	// 只印编号、不挂 id：同一块可以落进多个产物，id 重复了浏览器不知道该跳哪一个。
-	string block_leaf(const Document& doc, const Ctx& ctx, size_t idx) {
-		return "<li>" + block_label(doc, ctx, idx) + " <span class=\"qid\">q-" + std::to_string(idx) +
-		       "</span></li>\n";
-	}
-
-	string miss_leaf(const string& name) {
-		return "<li><span class=\"inst miss\">&lt;&lt; " + html_escape(name) + " &gt;&gt;</span></li>\n";
-	}
-~@
-
-这里只需要四样小东西：一个壳、一块的名字、一片叶子、一个坏名字。它们比任何一棵树活得久，所以单独成块。
-
-<< 命名空间树 >>= @
-	// 命名空间树：块名里的 `::` 本来就是一条路径，画出来就是树。
-	struct NsNode {
-		map<string, NsNode> kids;
-		vector<size_t> chunks;
-	};
-
-	// 名字按 `::` 切段。声明过但一块都没有的命名空间也要有节点：空的东西也是结构。
-	vector<string> ns_path(const string& name) {
-		vector<string> out;
-		size_t at = 0;
-		while (true) {
-			size_t sep = name.find("::", at);
-			if (sep == string::npos) break;
-			out.push_back(name.substr(at, sep - at));
-			at = sep + 2;
-		}
-		return out;
-	}
-
-	NsNode* ns_walk(NsNode& root, const vector<string>& path) {
-		NsNode* cur = &root;
-		for (const string& seg : path) cur = &cur->kids[seg];
-		return cur;
-	}
-
-	// 块的锚点用全书下标：一个块恰有一个叶子，所以 id 不会撞。
-	// 树里只印最后一段名字：`editor::清单` 挂在 `editor` 底下，前缀已经由节点说过了。
-	string ns_leaf(const Document& doc, const Ctx& ctx, size_t idx, const string& prefix) {
-		string shown = doc.chunks[idx].name;
-		string head = prefix.empty() ? string() : prefix + "::";
-		if (shown.compare(0, head.size(), head) == 0) shown = shown.substr(head.size());
-		std::ostringstream out;
-		out << "<li id=\"q-" << idx << "\">" << block_label(doc, ctx, idx, shown) << " <span class=\"qid\">q-"
-		    << idx << "</span>";
-		auto homes = ctx.homes.find(idx);
-		if (homes != ctx.homes.end())
-			for (const auto& p : homes->second) out << " <span class=\"home\">" << html_escape(p) << "</span>";
-		out << "</li>\n";
-		return out.str();
-	}
-
-	string ns_nodes(const Document& doc, const Ctx& ctx, const NsNode& n, const string& prefix) {
-		std::ostringstream out;
-		for (const auto& kv : n.kids) {
-			string full = prefix.empty() ? kv.first : prefix + "::" + kv.first;
-			string id;
-			for (char ch : full) id += ch == ':' ? '-' : ch;
-			out << tree_shell("<span class=\"ns\" id=\"ns-" + html_escape(id) + "\">" + html_escape(kv.first) +
-			                      "</span>",
-			                  ns_nodes(doc, ctx, kv.second, full));
-		}
-		for (size_t idx : n.chunks) out << ns_leaf(doc, ctx, idx, prefix);
-		return out.str();
-	}
-
-	NsNode ns_tree(const Document& doc) {
-		NsNode root;
-		for (const string& ns : doc.namespaces) ns_walk(root, ns_path(ns));
-		for (size_t i = 0; i < doc.chunks.size(); ++i)
-			ns_walk(root, ns_path(doc.chunks[i].name))->chunks.push_back(i);
-		return root;
-	}
-~@
-
-名字树的顺序是排过序的（`map` 给的字典序），不是源文件顺序。这一处不照源顺：树是用来找东西的，按字母找比按作者写到哪儿找靠得住。文件树正相反，它照挂载顺序：tangle 先铺哪个目录、先写哪个文件，树上就按那个次序。两棵树各答一个问题，没有理由用同一种排法。正文的顺序仍由源决定，三者互不干涉。
-
-块在名字树里只有一个叶子，所以 `q-<idx>` 这个 id 全书唯一，正文卡片右上角那个「图」就是靠它落回这里。文件树里同一块可能出现很多次（一个文件接上的块，别的文件也接），所以那里只印编号、不挂 id：编号说明这是同一块，id 则要回答浏览器该滚到哪一个，而这一问在文件树里没有唯一答案。
-
-名字在树里只印最后一段：`editor::清单` 挂在 `editor` 底下，前缀已经由节点说过。树把路径表达了一遍，名字里再抄一遍就是两处维护同一件事，写错一处，读者看不出哪处是对的。全名在 tooltip 里，要抄的时候指针停一下就有；真正需要抄名字的地方是正文，不是树。
-
-<< 文件树 >>= @
-	// 文件树：tangle 真正要铺出来的那棵树。根是 top，中间是目录与产物文件，
-	// 叶子是文件直接接上的块——这正好是 parse 出来的那道结构，不是调用链。
-	struct FsNode {
-		struct Kid {
-			bool is_dir = false;
-			string label;   // 盘上的名字：目录名，或带后缀的文件名
-			string key;     // 目录名，或 files 的键
-		};
-		vector<Kid> kids;   // 按挂载顺序：tangle 就是照这个次序建目录、写文件
-		map<string, FsNode> sub;
-	};
-
-	// 判据与 tangle 一致：没写内容的文件不落盘，这里也就不画。
-	// 挂了但还没定义的目录照画：它是空的，不是不存在。
-	void fs_walk(const Document& doc, const DirNode& d, FsNode& n) {
-		for (const Mount& mt : d.mounts) {
-			if (mt.is_dir) {
-				if (mt.name == "top") continue;
-				n.kids.push_back(FsNode::Kid{true, mt.name, mt.name});
-				auto it = doc.dirs.find(mt.name);
-				if (it != doc.dirs.end()) fs_walk(doc, it->second, n.sub[mt.name]);
-				continue;
-			}
-			string key = file_key(mt.name, mt.type);
-			auto it = doc.files.find(key);
-			if (it == doc.files.end() || !it->second.touched) continue;
-			n.kids.push_back(FsNode::Kid{false, mt.type.empty() ? mt.name : mt.name + suffix_of(mt.type), key});
-		}
-	}
-
-	// 文件下面是它直接接上的块，到这儿就停：再往下是调用链，那件事正文里做过了，
-	// 而且更准——每一块的实例行都是链接。树管"在哪儿"，正文管"由什么组成"。
-	string fs_nodes(const Document& doc, const Ctx& ctx, const FsNode& n, string prefix = "") {
-		std::ostringstream out;
-		for (const FsNode::Kid& k : n.kids) {
-			if (!k.is_dir) {
-				std::ostringstream lane;
-				for (const Inst& in : doc.files.at(k.key).body) {
-					try {
-						lane << block_leaf(doc, ctx, resolve(doc, in.name, in.ns, in.file, in.line));
-					} catch (Error&) {
-						lane << miss_leaf(in.name);
-					}
+<< 阅读器数据 >>= @
+	string note_anchor_id(const Document& doc, const Note& n, size_t idx) {
+		string base = "n-" + std::to_string(idx);
+		if (n.id.empty() && n.name.empty()) return base;
+		string stable;
+		if (!n.id.empty()) stable = "block-" + n.id;
+		else {
+			stable = "note-";
+			for (unsigned char ch : n.name) {
+				if (std::isalnum(ch) || ch == '-' || ch >= 128) stable += static_cast<char>(ch);
+				else {
+					const char* hex = "0123456789abcdef";
+					stable += '_'; stable += hex[ch / 16]; stable += hex[ch % 16];
 				}
-				out << tree_shell("<span class=\"file\" data-path=\"" + html_escape(prefix + k.label) + "\">" + html_escape(k.label) + "</span>", lane.str());
-				continue;
 			}
-			auto it = n.sub.find(k.key);
-			string kids = it == n.sub.end() ? string() : fs_nodes(doc, ctx, it->second, prefix + k.label + "/");
-			out << tree_shell("<span class=\"dir\">" + html_escape(k.label) + "/</span>", kids);
 		}
-		return out.str();
+		if (!n.id.empty() && find_note(doc, "#^" + n.id, {}, n.src_file) != idx) return base;
+		return stable;
 	}
 
-	// 根不写成 `top/`：盘上没有这个目录，它是"从这里开始铺"的那个入口。
-	string fs_tree(const Document& doc, const Ctx& ctx) {
-		auto top = doc.dirs.find("top");
-		if (top == doc.dirs.end()) return string();
-		FsNode root;
-		fs_walk(doc, top->second, root);
-		return tree_shell("<span class=\"dir\">top</span>", fs_nodes(doc, ctx, root));
+	void json_lines(std::ostringstream& out, const vector<string>& lines) {
+		out << "[";
+		for (size_t i = 0; i < lines.size(); ++i) {
+			if (i) out << ",";
+			out << json_str(lines[i]);
+		}
+		out << "]";
 	}
-~@
 
-文件树的叶子停在块，不再往下展开。再展开一遍就是调用链，而调用链正文里已经做过，并且做得更准：每一块里的实例行都是链接，点进去就是那一块的定义。树要是把同一条链复述一遍，读者就得在两处维护同一个理解。树负责在哪儿，正文负责由什么组成。
-
-名字错在树里不报错，画一条划掉的名字就够了：报错是 tangle 的事。渲染器少一个链接不该让整页塌掉，这和正文里那些空 `catch` 是同一条规矩。
-
-<< 两棵树 >>= @
-	string tree_html(const Document& doc, const Book& book) {
-		Ctx ctx = make_ctx(doc, book, "tree");
-		std::ostringstream out;
-		out << "<h1>结构索引</h1><p class=\"lead\"><a href=\"#ns\">命名空间 ↓</a>　/　<a href=\"#code\">产物文件 ↓</a></p>";
-		out << "<div class=\"trees\"><section><h2 id=\"ns\">命名空间</h2><p class=\"lead\">按全名查找定义。文件标签列出展开这段代码的产物。</p>";
-		out << "<ul class=\"tree\">" << ns_nodes(doc, ctx, ns_tree(doc), "") << "</ul>";
-		out << "</section><section><h2 id=\"code\">产物文件</h2><p class=\"lead\">按写盘位置浏览。每个文件下列出直接接入的块。</p>";
-		out << "<ul class=\"tree\">" << fs_tree(doc, ctx) << "</ul></section></div>";
-		return out.str();
+	void parts_json(std::ostringstream& out, const vector<Part>& parts) {
+		out << "[";
+		for (size_t i = 0; i < parts.size(); ++i) {
+			if (i) out << ",";
+			const Part& p = parts[i];
+			out << "{\"title\":" << json_str(p.title) << ",\"files\":[";
+			for (size_t k = 0; k < p.files.size(); ++k) {
+				if (k) out << ",";
+				out << json_str(p.files[k]);
+			}
+			out << "],\"kids\":";
+			parts_json(out, p.kids);
+			out << "}";
+		}
+		out << "]";
 	}
-~@
 
-`make_ctx(doc, book, "tree")` 里的 `"tree"` 不是页名，意思是"没有哪一块住在这里"，于是每个链接都带上页名前缀，从树里点回任意一篇都是 `1-types.html#c-3` 这样的完整地址。同页锚点那条捷径在这里用不上，这正是想要的效果。
-
-## 七、铺开
-
-最后一步是写盘。规则只有三条：目录建出来，每篇一个文件，名字不能撞；此外整本书还多四页，分别给目录、两棵树、源码和引用关系。
-
-<< 铺开 >>= @
-	int weave(const Document& doc, const Book& book, const string& outdir) {
-		if (book.order.empty()) throw Error(doc.main_file, 0, "目录是空的：没有一篇可写");
-		std::filesystem::create_directories(outdir);
-		const string vendor = "tangle/vendor/katex";
-		int count = 0;
-		auto save = [&](const string& name, const string& text) {
-			write_file(outdir + "/" + name + ".html", text);
-			++count;
+	string payload_json(const Document& doc, const Book& book) {
+		set<string> listed(book.order.begin(), book.order.end());
+		auto essay_of = [&](const string& path) -> string {
+			return listed.count(path) ? slug(path) : string();
 		};
-		write_file(outdir + "/reader.css", STYLE);
-		write_file(outdir + "/reader.js", SCRIPT);
-		write_file(outdir + "/library.js", reader_data(doc, book, make_ctx(doc, book, "")));
-		for (const string& src : book.order)
-			save(slug(src), enhance_page(page_html(doc, book, src), vendor));
-		save("index", page_shell(book.title, "", index_html(doc, book), "home"));
-		auto catalogs = catalogs_of(doc);
-		Ctx ctx = make_ctx(doc, book, "");
-		for (const auto& kv : catalogs)
-			save("catalog." + kv.first, page_shell(kv.second, "",
-			     "<p><a href=\"index.html\">← 目录</a></p>" + catalog_html(doc, ctx, kv.first), "home"));
-		save("tree", page_shell("结构", "", tree_html(doc, book), "tree"));
-		for (const string& view : {string("source"), string("graph")})
-			save(view, page_shell(view == "source" ? "源码" : "引用", "",
-			     "<noscript>此视图需要 JavaScript。<a href=\"tree.html\">打开静态结构索引</a></noscript>", view));
-		return count;
-	}
-~@
-
-返回写了几页，和 `tangle` 返回写了几个文件是同一个约定。调用方要用它区分什么都没写与写了三十页，让它自己数就会和实现慢慢对不上。过去的 `n + 2` 只算了目录页和两棵树。现在每写出一页就计一次数，源码与引用两页也在其中。
-
-`index.html`、`tree.html`、`source.html`、`graph.html` 归整本书所有。以 `tree.nw` 为例，篇当然可以取这个名字，写盘时给它另取一个不会撞车的地址。
-
-最早在写盘时用 `used` 这个集合检查重名。那时 `slug` 只取基名，撞车是迟早的事（同一本书里 `Chapter 2/2-types.nw` 与 `Chapter 3/2-types.nw` 都会变成 `2-types.html`），而这类错误若拖到写盘，只会得到一个文件静默覆盖另一个：页面上少一章，构建日志里什么都没有。现在 `build_book` 先查完全书，再生成任何一页的链接。
-
-### 从产物翻回原稿
-
-`fragment.c` 中两次调用 `print_rule()`，综合时会得到两条记录。它们在产物中的行号不同，原稿的坐标却相同。把这个对应关系带出综合器，读者便能从任意一次调用回到同一个定义。
-
-这里把 `file_lines` 交给两个读者。写盘时只取文字，排版时另存每行的来源。为分段临时补的空行没有作者，来源一栏就留空。书中有意展示的未完成程序也能排版，预览某个文件失败时，索引会在该文件的位置保留原因。
-
-一张引用图可能很小，展开却要走指数多条路径。整本书的源码预览共用二十万步块体行处理预算，耗尽时可以继续读原文。直接运行 `nw tangle` 生成程序不受这项预览限制。
-
-<< 阅读索引 >>= @
-	// 序列化时沿用编译器的名字查找。缺一块也能读书，丢失的边保留原名。
-	string reference(const Document& doc, const string& name, const vector<string>& ns) {
-		string full = reference_name(name, ns);
-		auto hit = doc.index.find(full);
-		return hit == doc.index.end() ? json_str(full) : std::to_string(hit->second);
-	}
-
-	string reader_data(const Document& doc, const Book& book, const Ctx& ctx) {
-		std::ostringstream out;
-		out << "const library = {pages:[\n";
-		for (const auto& src : book.order) {
-			string prose;
-			for (const Piece& p : read_source(doc, src))
-				if (p.kind == Piece::Prose) prose += join_lines(p.lines) + "\n";
-			out << "[" << json_str(page_title(src)) << "," << json_str(slug(src) + ".html")
-			    << "," << json_str(src) << "," << json_str(prose) << "],\n";
-		}
-		out << "], chunks:[\n";
-		for (size_t i = 0; i < doc.chunks.size(); ++i) {
-			const Chunk& c = doc.chunks[i];
-			out << "[" << json_str(c.name) << "," << json_str(ctx.href.at(i)) << ","
-			    << json_str(c.src_file) << "," << c.line << ",[";
-			string body;
+		map<size_t, vector<string>> homes = chunk_homes(doc);
+		vector<vector<size_t>> parents(doc.chunks.size());
+		for (size_t j = 0; j < doc.chunks.size(); ++j) {
+			const Chunk& c = doc.chunks[j];
+			set<size_t> seen;
 			for (const Line& l : c.lines) {
+				if (l.kind != Line::Inst) continue;
+				try {
+					size_t t = resolve(doc, l.name, l.ns, c.src_file, l.no);
+					if (seen.insert(t).second) parents[t].push_back(j);
+				} catch (Error&) {
+				}
+			}
+		}
+
+		std::ostringstream out;
+		out << "{\"title\":" << json_str(book.title)
+		    << ",\"revision\":" << json_str(doc.revision)
+		    << ",\"hasRecords\":" << (doc.results.empty() ? "false" : "true");
+
+		out << ",\"vocab\":{";
+		bool first = true;
+		for (const auto& kv : doc.vocab) {
+			if (!first) out << ",";
+			first = false;
+			out << json_str(kv.first) << ":" << json_str(kv.second.label);
+		}
+		out << "},\"fieldTypes\":{";
+		first = true;
+		for (const auto& kv : doc.field_types) {
+			if (!first) out << ",";
+			first = false;
+			out << json_str(kv.first) << ":" << json_str(kv.second.label);
+		}
+		out << "},\"relationTypes\":{";
+		first = true;
+		for (const auto& kv : doc.relation_types) {
+			if (!first) out << ",";
+			first = false;
+			out << json_str(kv.first) << ":" << json_str(kv.second.label);
+		}
+		out << "},\"review\":[";
+		first = true;
+		for (const string& r : doc.review) {
+			if (!first) out << ",";
+			first = false;
+			out << json_str(r);
+		}
+		out << "],\"namespaces\":[";
+		{
+			bool nsfirst = true;
+			for (const string& ns : doc.namespaces) {
+				if (!nsfirst) out << ",";
+				nsfirst = false;
+				out << json_str(ns);
+			}
+		}
+		out << "],\"parts\":";
+		parts_json(out, book.parts);
+
+		out << ",\"essays\":[";
+		for (size_t i = 0; i < book.order.size(); ++i) {
+			if (i) out << ",";
+			const string& src = book.order[i];
+			out << "{\"slug\":" << json_str(slug(src)) << ",\"path\":" << json_str(src)
+			    << ",\"title\":" << json_str(page_title(src)) << "}";
+		}
+		out << "],\"pages\":[";
+		for (size_t i = 0; i < book.order.size(); ++i) {
+			if (i) out << ",";
+			const string& src = book.order[i];
+			out << "{\"slug\":" << json_str(slug(src)) << ",\"path\":" << json_str(src)
+			    << ",\"title\":" << json_str(page_title(src)) << ",\"pieces\":[";
+			vector<Piece> ps = read_source(doc, src);
+			size_t seq = 0;
+			for (size_t k = 0; k < ps.size(); ++k) {
+				if (k) out << ",";
+				const Piece& p = ps[k];
+				if (p.kind == Piece::Prose) {
+					out << "{\"kind\":\"prose\",\"first\":" << p.first << ",\"lines\":";
+					json_lines(out, p.lines);
+					out << "}";
+				} else if (p.kind == Piece::Wire) {
+					out << "{\"kind\":\"wire\",\"first\":" << p.first
+					    << ",\"key\":" << json_str(p.key)
+					    << ",\"isDir\":" << (p.is_dir ? "true" : "false")
+					    << ",\"isList\":" << (p.is_list ? "true" : "false") << ",\"lines\":";
+					json_lines(out, p.lines);
+					out << ",\"insts\":[";
+					bool ifirst = true;
+					if (!p.is_dir && !p.is_list) {
+						auto it = doc.files.find(p.key);
+						if (it != doc.files.end()) {
+							for (const Inst& in : it->second.body) {
+								if (in.file != src) continue;
+								long target = -1;
+								try { target = static_cast<long>(resolve(doc, in.name, in.ns, in.file, in.line)); }
+								catch (Error&) {}
+								if (!ifirst) out << ",";
+								ifirst = false;
+								out << "{\"line\":" << in.line << ",\"name\":" << json_str(in.name)
+								    << ",\"target\":" << target << "}";
+							}
+						}
+					}
+					out << "]}";
+				} else if (p.kind == Piece::Chunk) {
+					++seq;
+					out << "{\"kind\":\"chunk\",\"id\":" << p.idx << ",\"seq\":" << seq
+					    << ",\"first\":" << p.first << "}";
+				} else {
+					out << "{\"kind\":\"note\",\"idx\":" << p.idx << ",\"first\":" << p.first << "}";
+				}
+			}
+			out << "]}";
+		}
+		out << "]";
+
+		// 块表：下标即 id，逐行结构供前端分行高亮与实例链接。
+		out << ",\"chunks\":[";
+		for (size_t i = 0; i < doc.chunks.size(); ++i) {
+			if (i) out << ",";
+			const Chunk& c = doc.chunks[i];
+			auto hi = homes.find(i);
+			string lang = (hi == homes.end() || hi->second.empty()) ? string() : lang_of(hi->second.front());
+			string plain;
+			for (const Line& l : c.lines)
+				plain += (l.kind == Line::Inst ? l.indent + "<< " + l.name + " >>" : l.text) + "\n";
+			out << "{\"id\":" << i << ",\"name\":" << json_str(c.name)
+			    << ",\"todo\":" << (c.todo ? "true" : "false")
+			    << ",\"file\":" << json_str(c.src_file) << ",\"essaySlug\":" << json_str(essay_of(c.src_file))
+			    << ",\"line\":" << c.line << ",\"end\":" << c.end_line
+			    << ",\"lang\":" << json_str(lang) << ",\"text\":" << json_str(plain) << ",\"homes\":[";
+			if (hi != homes.end())
+				for (size_t k = 0; k < hi->second.size(); ++k) {
+					if (k) out << ",";
+					out << json_str(hi->second[k]);
+				}
+			out << "],\"lines\":[";
+			for (size_t k = 0; k < c.lines.size(); ++k) {
+				if (k) out << ",";
+				const Line& l = c.lines[k];
 				if (l.kind == Line::Inst) {
-					out << reference(doc, l.name, l.ns) << ",";
-					body += l.indent + "<< " + l.name + " >>\n";
-				} else body += l.text + "\n";
+					long target = -1;
+					try { target = static_cast<long>(resolve(doc, l.name, l.ns, c.src_file, l.no)); }
+					catch (Error&) {}
+					out << "{\"kind\":\"inst\",\"text\":" << json_str(l.text)
+					    << ",\"name\":" << json_str(l.name) << ",\"indent\":" << json_str(l.indent)
+					    << ",\"no\":" << l.no << ",\"target\":" << target << "}";
+				} else {
+					out << "{\"kind\":\"code\",\"text\":" << json_str(l.text) << ",\"no\":" << l.no << "}";
+				}
 			}
-			out << "]," << json_str(body) << "," << c.todo << ",[";
-			for (const Line& l : c.lines) out << l.no << ",";
-			out << "]],\n";
-		}
-		out << "], files:[\n";
-		size_t budget = 200000;
-		for (const auto& entry : file_paths(doc)) {
-			auto found = doc.files.find(entry.first);
-			if (found == doc.files.end() || !found->second.touched) continue;
-			const auto& f = found->second;
-			out << "[" << json_str(entry.second) << ",[";
-			for (const auto& in : f.body) out << reference(doc, in.name, in.ns) << ",";
-			out << "],";
-			try {
-				auto lines = file_lines(doc, f, budget);
-				out << "[";
-				for (const auto& line : lines)
-					out << "[" << (line.no ? std::to_string(line.chunk) : "-1")
-					    << "," << line.no << "," << json_str(line.text) << "],";
-				out << "]";
-			} catch (const Error& e) {
-				out << json_str(e.where());
+			out << "],\"parents\":[";
+			for (size_t k = 0; k < parents[i].size(); ++k) {
+				if (k) out << ",";
+				out << parents[i][k];
 			}
-			out << "],\n";
+			out << "]}";
 		}
-		// 新增独立键，不动 pages/chunks/files 的原数组形状。
-		out << "], notes:[\n";
+		out << "],\"notes\":[";
 		for (size_t i = 0; i < doc.notes.size(); ++i) {
+			if (i) out << ",";
 			const Note& n = doc.notes[i];
 			string label = n.type;
 			auto v = doc.vocab.find(n.type);
 			if (v != doc.vocab.end()) label = v->second.label;
-			string url = slug(n.src_file) + ".html#n-" + std::to_string(i);
-			string text = join_lines(note_body(doc, i));
-			out << "[" << json_str(n.name) << "," << json_str(n.title) << "," << json_str(n.type) << ","
-			    << json_str(label) << "," << json_str(url) << "," << json_str(text) << ","
-			    << json_str(n.src_file) << "," << n.line << "," << json_str(n.id) << ",[";
-			for (const auto& kv : n.fields)
-				out << "[" << json_str(kv.first) << "," << json_str(kv.second) << "],";
-			out << "]],\n";
-		}
-		out << "], title:" << json_str(book.title) << ", fields:[";
-		for (const auto& kv : doc.field_types)
-			out << "[" << json_str(kv.first) << "," << json_str(kv.second.label) << "],";
-		out << "], passages:[\n";
-		for (const string& src : book.order) {
-			for (const Piece& p : read_source(doc, src)) {
-				if (p.kind != Piece::Prose) continue;
-				cmark_node* tree = md_tree(p.lines);
-				for (cmark_node* n = cmark_node_first_child(tree); n; n = cmark_node_next(n)) {
-					int start = cmark_node_get_start_line(n), end = cmark_node_get_end_line(n);
-					string text;
-					for (int i = start; i > 0 && i <= end && i <= static_cast<int>(p.lines.size()); ++i)
-						text += p.lines[i - 1] + "\n";
-					out << "[" << json_str(slug(src) + ".html#p-" + std::to_string(p.first + start - 1))
-					    << "," << json_str(trim(text)) << "],\n";
-				}
-				cmark_node_free(tree);
+			vector<string> body = note_body(doc, i);
+			out << "{\"idx\":" << i << ",\"name\":" << json_str(n.name)
+			    << ",\"title\":" << json_str(n.title) << ",\"type\":" << json_str(n.type)
+			    << ",\"typeLabel\":" << json_str(label) << ",\"id\":" << json_str(n.id)
+			    << ",\"fold\":" << json_str(n.fold) << ",\"syntax\":" << json_str(n.syntax)
+			    << ",\"anchor\":" << json_str(note_anchor_id(doc, n, i))
+			    << ",\"file\":" << json_str(n.src_file) << ",\"essaySlug\":" << json_str(essay_of(n.src_file))
+		    << ",\"line\":" << n.line << ",\"end\":" << n.end_line << ",\"bodyBegin\":" << n.body_begin
+		    << ",\"body\":";
+			json_lines(out, body);
+			out << ",\"text\":" << json_str(join_lines(body)) << ",\"fields\":[";
+			for (size_t k = 0; k < n.fields.size(); ) {
+				auto it = n.fields.begin();
+				std::advance(it, static_cast<long>(k));
+				if (k) out << ",";
+				string flabel = doc.field_types.count(it->first) ? doc.field_types.at(it->first).label : it->first;
+				out << "{\"key\":" << json_str(it->first) << ",\"label\":" << json_str(flabel)
+				    << ",\"value\":" << json_str(it->second) << "}";
+				++k;
 			}
+			out << "]}";
 		}
-		// 编号的前段沿用 chunk 下标，后段按知识块在文档中的顺序接上。
-		out << "], edges:[\n";
-		auto node = [&](size_t i, bool note) { return note ? i + doc.chunks.size() : i; };
+		out << "],\"cites\":[";
+		for (size_t i = 0; i < doc.cites.size(); ++i) {
+			const Cite& c = doc.cites[i];
+			size_t tgt = cite_target(doc, c);
+			long resolved = tgt == SIZE_MAX ? -1L : static_cast<long>(tgt);
+			long from = c.from_note == SIZE_MAX ? -1L : static_cast<long>(c.from_note);
+			if (i) out << ",";
+			out << "{\"id\":" << i << ",\"token\":" << json_str(c.token)
+			    << ",\"target\":" << json_str(c.target) << ",\"alias\":" << json_str(c.alias)
+			    << ",\"targetKind\":" << json_str(c.target_kind) << ",\"kind\":" << json_str(c.kind)
+			    << ",\"file\":" << json_str(c.file) << ",\"essaySlug\":" << json_str(essay_of(c.file))
+			    << ",\"line\":" << c.line << ",\"col\":" << c.col
+			    << ",\"fromNote\":" << from << ",\"resolved\":" << resolved << "}";
+		}
+		out << "],\"relations\":[";
+		bool rfirst = true;
 		for (const Relation& r : doc.relations) {
 			size_t a = relation_end(doc, r.src, r.src_ns, r.src_note, r.file);
 			size_t b = relation_end(doc, r.dst, r.dst_ns, r.dst_note, r.file);
 			if (a == SIZE_MAX || b == SIZE_MAX) continue;
-			string label = doc.relation_types.count(r.rel) ? doc.relation_types.at(r.rel).label : r.rel;
-			out << "[" << node(a, r.src_note) << "," << node(b, r.dst_note) << "," << json_str(label) << "],\n";
+			string label = doc.relation_types.count(r.rel) ? doc.relation_types.at(r.rel).label
+			                                               : (r.rel == "->" ? "解释 / 关联" : r.rel);
+			if (!rfirst) out << ",";
+			rfirst = false;
+			out << "{\"src\":" << a << ",\"dst\":" << b
+			    << ",\"srcNote\":" << (r.src_note ? "true" : "false")
+			    << ",\"dstNote\":" << (r.dst_note ? "true" : "false")
+			    << ",\"rel\":" << json_str(r.rel) << ",\"label\":" << json_str(label)
+			    << ",\"file\":" << json_str(r.file) << ",\"line\":" << r.line << "}";
 		}
-		for (size_t k = 0; k < doc.cites.size(); ++k) {
-			const Cite& c = doc.cites[k];
-			size_t dst = cite_target(doc, c);
-			if (dst == SIZE_MAX) continue;
-			string from = c.from_note == SIZE_MAX ? "-1" : std::to_string(node(c.from_note, true));
-			out << "[" << from << "," << node(dst, c.target_kind == "note") << ","
-			    << json_str(c.kind == "soft" ? "提及" : c.kind == "block" ? "块引用" : "引用") << ","
-			    << json_str(cite_href(ctx, c, k)) << "],\n";
+		out << "],\"files\":[";
+		size_t budget = 200000;
+		bool ffirst = true;
+		for (const auto& entry : file_paths(doc)) {
+			auto found = doc.files.find(entry.first);
+			if (found == doc.files.end() || !found->second.touched) continue;
+			if (!ffirst) out << ",";
+			ffirst = false;
+			const auto& f = found->second;
+			string lines_json = "[]", error;
+			try {
+				auto lines = file_lines(doc, f, budget);
+				std::ostringstream buf;
+				buf << "[";
+				for (size_t k = 0; k < lines.size(); ++k) {
+					if (k) buf << ",";
+					const auto& line = lines[k];
+					buf << "[" << (line.no ? std::to_string(line.chunk) : "-1")
+					    << "," << line.no << "," << json_str(line.text) << "]";
+				}
+				buf << "]";
+				lines_json = buf.str();
+			} catch (const Error& e) {
+				error = e.where();
+			}
+			out << "{\"name\":" << json_str(entry.second) << ",\"roots\":[";
+			for (size_t k = 0; k < f.body.size(); ++k) {
+				if (k) out << ",";
+				try {
+					out << resolve(doc, f.body[k].name, f.body[k].ns, f.body[k].file, f.body[k].line);
+				} catch (Error&) {
+					out << "-1";
+				}
+			}
+			out << "],\"lines\":" << lines_json << ",\"error\":" << json_str(error) << "}";
 		}
-		out << "], views:[\n";
+		out << "],\"views\":[";
 		for (size_t i = 0; i < doc.views.size(); ++i) {
 			const ViewDef& v = doc.views[i];
-			out << "[" << json_str(v.name) << ",[";
-			for (size_t k = 0; k < v.rules.size(); ++k)
-				out << (k ? ", " : "") << "[" << json_str(v.rules[k].key) << ","
-				    << json_str(v.rules[k].mode) << "]";
-			out << "]],\n";
+			if (i) out << ",";
+			out << "{\"name\":" << json_str(v.name) << ",\"rules\":[";
+			for (size_t k = 0; k < v.rules.size(); ++k) {
+				if (k) out << ",";
+				out << "{\"key\":" << json_str(v.rules[k].key) << ",\"mode\":" << json_str(v.rules[k].mode) << "}";
+			}
+			out << "]}";
 		}
-		out << "]};\n";
+		out << "],\"asserts\":[";
+		for (size_t i = 0; i < doc.asserts.size(); ++i) {
+			const Assertion& a = doc.asserts[i];
+			if (i) out << ",";
+			out << "{\"src\":" << json_str(a.src) << ",\"dst\":" << json_str(a.dst)
+			    << ",\"op\":" << json_str(a.op) << ",\"count\":" << a.count
+			    << ",\"file\":" << json_str(a.file) << ",\"line\":" << a.line << "}";
+		}
+		out << "],\"records\":[";
+		bool tfirst = true;
+		for (const auto& kv : doc.results) {
+			set<std::pair<string, string>> seen;
+			for (auto rit = kv.second.rbegin(); rit != kv.second.rend(); ++rit) {
+				const TestRecord& r = *rit;
+				if (!seen.emplace(r.revision, r.environment).second) continue;
+				bool current = doc.revision == r.revision;
+				string state = current ? r.status : "unknown";
+				string label = current ? "本版" : (doc.revision.empty() ? "版本未核对" : "版本不符 · 已过期");
+				if (!tfirst) out << ",";
+				tfirst = false;
+				out << "{\"key\":" << json_str(kv.first) << ",\"state\":" << json_str(state)
+				    << ",\"current\":" << (current ? "true" : "false")
+				    << ",\"label\":" << json_str(label) << ",\"revision\":" << json_str(r.revision)
+				    << ",\"environment\":" << json_str(r.environment) << ",\"status\":" << json_str(r.status)
+				    << ",\"detail\":" << json_str(r.detail) << "}";
+			}
+		}
+		out << "]}";
 		return out.str();
 	}
 ~@
 
-## 八、跑起来
+## 三、铺开：单文件自包含
 
-下面是当初第一次拿掉临时豁免的编译记录。到这一篇为止，weave 的四个部件接齐了。
+写盘只剩一个文件。样式、脚本和数据都在里面，拷走这一个 HTML、双击、断网、放到别的机器上，看到的都是同一本书的阅读器。
 
-```
-python3 bootstrap.py tangle -o /tmp/w5 book/skeleton.nw "book/Chapter 3"/*.nw book/Chapter\ 4/1-cli.nw book/Chapter\ 5/*.nw
-g++ -std=c++17 -Wall -Wextra -I/tmp/w5 -c /tmp/w5/weave.cpp
-```
+有两处字符串处理不能省：
 
-再往下是命令行那一篇的事：给它一个 `weave` 子命令，把 AST 里的书展开成这份渲染树，把页写到 `-o` 指的地方。等那条命令通了，这本书就能自己排自己：同一份源，一条给编译器，一条给读者。
+1. JSON 里所有的 `<` 一律换成 `\u003c`。对 JSON 语义完全等价（解析器会还原成 `<`），但它保证载荷里永远不会出现 `</script>` 或 `<!--`——HTML 解析器在 `<script>` 标签里不管 `type` 是什么，都按脚本数据的规则找结束符。`test_v4_records` 里那条 `<script>alert(1)</script>` 测试记录因此连标签都拼不成。
+2. 样式与脚本若意外含有 `</style` / `</script`，直接报错拒绝写出，不把残缺的页面递给读者。esbuild 默认会把 JS 字符串里的 `</script` 转义掉，这一条是兜底断言。
+
+`weave` 返回篇数（`book.order.size()`），与 `weave_md` 返回写出的文件数同一个口径：调用方拿到的是“这本书收录了几篇”。
+
+<< 铺开 >>= @
+	string json_for_html(string json) {
+		string out;
+		out.reserve(json.size());
+		for (char c : json) {
+			if (c == '<') out += "\\u003c";
+			else out.push_back(c);
+		}
+		return out;
+	}
+
+	int weave(const Document& doc, const Book& book, const string& outdir) {
+		if (book.order.empty()) throw Error(doc.main_file, 0, "目录是空的：没有一篇可写");
+		if (string(STYLE).find("</style") != string::npos)
+			throw Error(outdir, 0, "样式里含 </style，不能内联");
+		if (string(SCRIPT).find("</script") != string::npos)
+			throw Error(outdir, 0, "脚本里含 </script，不能内联");
+		std::filesystem::create_directories(outdir);
+		string title = html_escape(book.title.empty() ? string("Neoweb") : book.title);
+		string data = json_for_html(payload_json(doc, book));
+		std::ostringstream html;
+		html << "<!doctype html>\n<html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\n"
+		        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
+		        "<title>" << title << " · Neoweb</title>\n"
+		        "<style>" << STYLE << "</style>\n"
+		        "</head><body><div id=\"root\"></div>\n"
+		        "<script id=\"nw-data\" type=\"application/json\">" << data << "</script>\n"
+		        "<script>" << SCRIPT << "</script>\n"
+		        "</body></html>\n";
+		write_file(outdir + "/index.html", html.str());
+		return static_cast<int>(book.order.size());
+	}
+~@
+
+`STYLE` 是 `constexpr char[]`，结尾自带 `'\0'`，用 `string(STYLE)` 求一次长度就够，不必先判空指针——编译期数组永远非空。写盘调用与原来一样是 `write_file`（内部会建目录、抛 `Error`），`watch` 的临时目录换入流程不需要为单文件另写一套。

@@ -1,0 +1,586 @@
+# 卡片与视图单元
+
+这一篇 tangle 出 `tangle/app/cards.jsx`：所有场景共用的富文本容器、代码体、实现卡、知识卡、接线卡、散文段组件与任务面板。把卡片单独放在基础模块里，是为了让阅读场景、图谱详情预览和索引页复用同一份渲染逻辑，而不是三处各写一遍再慢慢走样。
+
+[[ 卡片状态分层 ]]<decision> @
+area 阅读器;
+status 已接入;
+卡片的展开与收起由三层状态决定：底层默认（普通卡展开、Callout 标 `-` 的卡收起），中层是视图规则或类型覆盖传来的 `mode` prop，顶层是读者当场点击留下的 `manual` state。`mode` 改变时 `manual` 清零，保证切换阅读预设立即生效；外部深链命中折叠卡内部时通过 `reveal` 信号把顶层拨到展开。三层各管一件事，互不覆写。
+~@
+
+## 一、富文本容器与点阵图
+
+Markdown 渲染出的 HTML 交给 `dangerouslySetInnerHTML`，但 `dot` 围栏只占了一个 `<div class="dot-slot" data-src="…">` 空槽位。`RichHtml` 在每次 `html` 更新后用 `useLayoutEffect` 找出这些槽位 DOM 节点，用 `createPortal` 把真正的 `<DotGraph>` 组件挂进去。
+
+`DotGraph` 第一次挂载时才调用 `Graphviz.load()`（模块级缓存同一个 Promise，全书所有图只初始化一次 WASM）。画出的 SVG 剥掉 XML 声明后给 `id="`、`url(#` 与 `href="#` 统一加 `g<n>_` 前缀——同页多张图之间箭头与渐变引用互不串线。加载中与布局失败时都显示 DOT 源码块，读者永远能看到原内容。
+
+点击富文本里的 `a.kref`（引用链接）时在容器上做事件委托：`preventDefault` 后改 `location.hash` 走应用路由；若目标 hash 与当前完全相同（例如重复点同一个引用）手动派发一次 `hashchange`，让定位逻辑仍有机会响应。
+
+<< 富文本容器 >>= @
+	import React, { createContext, useContext, useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
+	export const AppContext = createContext(null)
+	import { createPortal } from 'react-dom'
+	import { Graphviz } from '../../vendor/web/graphviz/graphviz.js'
+	import { Icon } from './icons.jsx'
+	import { parseProseUnits, plainSummary, highlightLines } from './markdown.js'
+
+	let gvPromise = null
+	function getGraphviz() {
+	  if (!gvPromise) gvPromise = Graphviz.load()
+	  return gvPromise
+	}
+
+	let graphSeq = 0
+	function prefixSvg(svg, pre) {
+	  return svg
+	    .replace(/id="/g, 'id="' + pre)
+	    .replace(/url\(#/g, 'url(#' + pre)
+	    .replace(/href="#/g, 'href="#' + pre)
+	}
+
+	function DotGraph({ source }) {
+	  const [svg, setSvg] = useState('')
+	  const prefixRef = useRef('g' + (++graphSeq) + '_')
+	  useEffect(() => {
+	    let live = true
+	    getGraphviz()
+	      .then(gv => gv.layout(source, 'svg', 'dot'))
+	      .then(raw => {
+	        const a = raw.indexOf('<svg'), b = raw.lastIndexOf('</svg>')
+	        if (a < 0 || b < 0) throw new Error('no svg')
+	        if (live) setSvg(prefixSvg(raw.slice(a, b + 6), prefixRef.current))
+	      })
+	      .catch(() => {})
+	    return () => { live = false }
+	  }, [source])
+	  if (svg) return <div className="diagram" dangerouslySetInnerHTML={{ __html: svg }}/>
+	  return <pre className="sample dot-fallback"><code>{source}</code></pre>
+	}
+
+	export function RichHtml({ html, className = '' }) {
+	  const appCtx = useContext(AppContext)
+	  const ref = useRef(null)
+	  const [dots, setDots] = useState([])
+	  useLayoutEffect(() => {
+	    const root = ref.current
+	    if (!root) return
+	    const found = Array.from(root.querySelectorAll('.dot-slot')).map(n => ({
+	      node: n,
+	      src: (() => { try { return decodeURIComponent(n.getAttribute('data-src') || '') } catch { return '' } })(),
+	    }))
+	    setDots(found)
+	  }, [html])
+	  const onClick = e => {
+	    if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button !== 0) return
+	    const a = e.target.closest('a.kref')
+	    if (!a) return
+	    if (a.classList.contains('kref-note') && a.dataset.cite && appCtx) {
+	      e.preventDefault()
+	      appCtx.openPeek(Number(a.dataset.cite), a)
+	      return
+	    }
+	    if (!a.hash) return
+	    e.preventDefault()
+	    if (a.hash === location.hash) window.dispatchEvent(new Event('hashchange'))
+	    else location.hash = a.hash
+	  }
+	  return (
+	    <>
+	      <div ref={ref} className={'rich ' + className} onClick={onClick} dangerouslySetInnerHTML={{ __html: html }}/>
+	      {dots.map((d, i) => createPortal(<DotGraph source={d.src}/>, d.node, String(i)))}
+	    </>
+	  )
+	}
+~@
+
+`createPortal(children, container, key)` 的第三个参数才是 portal 的 key：写上它能让槽位增减时旧 portal 干净卸载，不在已脱离文档的节点里留 React 子树。
+
+## 二、测试记录与代码行
+
+测试记录 `detail` 来自外部 TSV 文件，可能包含 `<script>` 之类的字符。这里只用 React 文本子节点渲染（`{r.detail}`），React 自动转义；绝不用 `dangerouslySetInnerHTML` 渲染任何记录字段。
+
+状态色由 `data-state` 属性承载（与 CSS 选择器 `[data-state=fail]` 等配合）：本版通过是 `pass`，本版失败是 `fail`/`error`/`skip`，非本版或版本未核对一律 `unknown`。标签文字明确写「本版」「版本未核对」或「版本不符 · 已过期」，不让读者把过期结果误当本版结果。
+
+`CodeBody` 逐行渲染：普通行把 `highlightLines` 算好的 HTML 放进单元格，实例行单独渲染成指向目标块的 `<a class="inst">` 链接。带 `traceLine`（从「源码」场景点某行来源跳回时带上 `?line=`）时，对应行加 `traced` 底色并滚到正中，上方一条 `.trace` 条写清原稿文件与行号。`shown` 切片包在 `useMemo` 里，引用稳定，不会每次渲染都让高亮缓存失效。
+
+<< 测试记录与代码体 >>= @
+	export function TestRecords({ records, emptyText = '测试 · 未提供记录' }) {
+	  if (!records || !records.length)
+	    return emptyText ? <small className="test-missing">{emptyText}</small> : null
+	  return (
+	    <div className="test-list">
+	      {records.map((r, i) => (
+	        <div className="test-record" data-state={r.state} key={r.key + '|' + r.revision + '|' + r.environment + '|' + i}>
+	          <span className="test-label">{r.label}</span>
+	          <span className="test-sep"> · </span><code>{r.revision}</code>
+	          <span className="test-sep"> · </span><span>{r.environment}</span>
+	          <span className="test-sep"> · </span><span className="test-status-word">{r.status}</span>
+	          {r.detail ? <span className="test-detail"> {r.detail}</span> : null}
+	        </div>
+	      ))}
+	    </div>
+	  )
+	}
+
+	export function noteRecordKeys(ctx, noteIdx) {
+	  const keys = ['n' + noteIdx]
+	  const seen = new Set(keys)
+	  for (const r of ctx.data.relations) {
+	    let k = null
+	    if (r.srcNote && r.src === noteIdx) k = (r.dstNote ? 'n' : 'c') + r.dst
+	    if (r.dstNote && r.dst === noteIdx) k = (r.srcNote ? 'n' : 'c') + r.src
+	    if (k && !seen.has(k)) { seen.add(k); keys.push(k) }
+	  }
+	  return keys
+	}
+
+	export function CodeBody({ ctx, c, traceLine = 0, limit = 0 }) {
+	  const rowRef = useRef(null)
+	  const shown = useMemo(() => limit > 0 ? c.lines.slice(0, limit) : c.lines, [c.lines, limit])
+	  const htmlRows = useMemo(() =>
+	    highlightLines(shown.map(l => l.kind === 'inst' ? null : l.text), c.lang),
+	    [shown, c.lang])
+	  useEffect(() => {
+	    if (traceLine && rowRef.current) rowRef.current.scrollIntoView({ block: 'center' })
+	  }, [traceLine])
+	  return (
+	    <div className="code-body">
+	      {traceLine ? <div className="trace">{c.file} · 第 {traceLine} 行</div> : null}
+	      {shown.map((ln, i) => (
+	        <div ref={traceLine && ln.no === traceLine ? rowRef : null}
+	             className={'code-row' + (traceLine && ln.no === traceLine ? ' traced' : '')}
+	             data-no={ln.no} key={i}>
+	          <span className="ln" aria-hidden="true">{ln.no}</span>
+	          {ln.kind === 'inst' ? (
+	            <span className="lc inst-line">
+	              {ln.indent}
+	              {ln.target >= 0 && ctx.data.chunks[ln.target]?.essaySlug ? (
+	                <a className="inst" href={ctx.nav.read(ctx.data.chunks[ln.target].essaySlug, 'c-' + ln.target)}>{'<< ' + ln.name + ' >>'}</a>
+	              ) : <span className="inst miss">{'<< ' + ln.name + ' >>'}</span>}
+	            </span>
+	          ) : (
+	            <span className="lc" dangerouslySetInnerHTML={{ __html: htmlRows[i] || '' }}/>
+	          )}
+	        </div>
+	      ))}
+	    </div>
+	  )
+	}
+~@
+
+## 三、实现卡与接线卡
+
+`ChunkCard` 外壳 `<figure className="chunk-card" id="c-<全局下标>">`：外层卡片永远在 DOM 里，哪怕内部代码折起，`App` 按 `getElementById` 找锚点时总能找到它，随后 `reveal` effect 再把内部展开。头部是一行：序号、`<< 名字 >>` 链接、TODO 标记、落地产物 chips，以及右侧三个小控件（折叠开关、图谱跳转 SVG、书签开关）。
+
+代码超过 44 行且未点「展开全部」时先露 34 行，底部放一条整宽按钮标明总行数。底部的关联与引用收在一个克制的页脚里：被哪些知识块解释用链接直列，正文提及折进 `<details>`，测试记录只在该块确实有记录时显示。
+
+`WireCard`（接线块）默认收成一行摘要，不再让浅蓝大色块横占首屏：左边一句「接线」标签加原文首行（例如 `file<c> weave`），右边展开按钮。展开后逐行显示原文，行内的 `<< 名字 >>` 按编译器给出的 `insts`（含原行号与解析目标）换成可点链接。
+
+<< 实现与接线卡片 >>= @
+	export function ChunkCard({ ctx, c, seq = 0, mode = '', traceLine = 0, defaultOpen = true }) {
+	  const cardRef = useRef(null)
+	  const [manual, setManual] = useState(null)
+	  const [more, setMore] = useState(false)
+	  useEffect(() => { setManual(null) }, [mode])
+	  const m = manual || mode || (defaultOpen ? 'show' : 'fold')
+	  const open = m !== 'fold'
+	  const summary = m === 'summary'
+	  const longCode = c.lines.length > 44 && !more && !summary
+	  useEffect(() => {
+	    if (!ctx.reveal?.at || !cardRef.current) return
+	    const el = document.getElementById(ctx.reveal.at)
+	    if (el && (cardRef.current === el || cardRef.current.contains(el))) {
+	      setManual('show')
+	      setMore(true)
+	    }
+	  }, [ctx.reveal])
+	  const bookmarked = ctx.bookmarks.some(b => b.kind === 'chunk' && b.id === c.id)
+	  const relNotes = (ctx.model.relInChunk.get(c.id) || []).filter(r => r.srcNote)
+	  const cites = ctx.model.citesChunk.get(c.id) || []
+	  const recs = ctx.model.recordsMap.get('c' + c.id) || []
+	  return (
+	    <figure className={'chunk-card' + (traceLine ? ' has-trace' : '')} id={'c-' + c.id} data-chunk={c.id} ref={cardRef}>
+	      <figcaption className="chunk-head">
+	        <span className="seq">{seq ? '#' + seq : '#' + c.id}</span>
+	        <a className="cname" href={c.essaySlug ? ctx.nav.read(c.essaySlug, 'c-' + c.id) : undefined}>{'<< ' + c.name + ' >>'}</a>
+	        {c.todo ? <span className="todo-tag">TODO</span> : null}
+	        <span className="homes">
+	          {c.homes.map(h => <a className="home" key={h} href={ctx.nav.source(h)}>{h}</a>)}
+	        </span>
+	        <span className="card-actions">
+          <button type="button" className="fold-btn icon-btn" aria-expanded={open} aria-label={open ? '收起代码块' : '展开代码块'} title={open ? '收起' : '展开'}
+                  onClick={() => setManual(open ? 'fold' : 'show')}><Icon name="chevron" size={16}/></button>
+	          <a className="icon-btn" href={ctx.nav.graph('c' + c.id)} title="在结构图中查看" aria-label="在结构图中查看"><Icon name="network" size={15}/></a>
+	          <button type="button" className={'icon-btn bookmark-btn' + (bookmarked ? ' on' : '')}
+	                  aria-label={bookmarked ? '取消书签' : '加入书签'} aria-pressed={bookmarked}
+	                  onClick={() => ctx.toggleBookmark({ kind: 'chunk', id: c.id, title: c.name, slug: c.essaySlug, anchor: 'c-' + c.id })}>
+	            <Icon name="bookmark" size={15}/>
+	          </button>
+	        </span>
+	      </figcaption>
+	      {open && (summary ? (
+	        <div className="reading-summary">{c.text.trim().replace(/\s+/g, ' ').slice(0, 96)}{c.text.trim().length > 96 ? '…' : ''}</div>
+	      ) : (
+	        <CodeBody ctx={ctx} c={c} traceLine={traceLine} limit={longCode ? 34 : 0}/>
+	      ))}
+	      {open && longCode && (
+	        <button type="button" className="more" aria-label={`展开全部（${c.lines.length} 行）`} title={`展开全部（${c.lines.length} 行）`} onClick={() => setMore(true)}><Icon name="chevronsDown" size={16}/></button>
+	      )}
+	      {open && (relNotes.length > 0 || cites.length > 0 || recs.length > 0) && (
+	        <div className="chunk-foot">
+	          {relNotes.length > 0 && (
+	            <div className="explained-by"><span className="rel-title">解释与关联</span>
+	              {relNotes.map((r, i) => {
+	                const n = ctx.data.notes[r.src]
+	                return n ? <a className="chunk-note-link" key={i} href={n.essaySlug ? ctx.nav.read(n.essaySlug, 'n-' + n.idx) : undefined}>{n.title}</a> : null
+	              })}
+	            </div>
+	          )}
+	          {(cites.length > 0 || recs.length > 0) && (
+	            <div className="chunk-meta-row">
+	              {cites.length > 0 && (
+	                <details className="card-backlinks"><summary>正文引用 {cites.length} 处</summary>
+	                  <ul>{cites.map(ct => (
+	                    <li key={ct.id}><a href={ct.essaySlug ? ctx.nav.read(ct.essaySlug, 'ref-' + ct.id) : undefined}>
+	                      {ct.file} 第 {ct.line} 行</a></li>
+	                  ))}</ul>
+	                </details>
+	              )}
+	              <TestRecords records={recs} emptyText=""/>
+	            </div>
+	          )}
+	        </div>
+	      )}
+	    </figure>
+	  )
+	}
+
+	function wireLineNodes(raw, list, ctx) {
+	  if (!list || !list.length) return raw
+	  const out = []
+	  let pos = 0, n = 0, key = 0
+	  while (pos < raw.length) {
+	    const open = raw.indexOf('<<', pos)
+	    if (open < 0 || n >= list.length) break
+	    const close = raw.indexOf('>>', open + 2)
+	    if (close < 0) break
+	    out.push(raw.slice(pos, open))
+	    const inst = list[n++]
+	    const ch = inst.target >= 0 ? ctx.data.chunks[inst.target] : null
+	    const href = ch && ch.essaySlug ? ctx.nav.read(ch.essaySlug, 'c-' + inst.target) : undefined
+	    out.push(href
+	      ? <a className="inst" href={href} key={key++}>{'<< ' + inst.name + ' >>'}</a>
+	      : <span className="inst miss" key={key++}>{'<< ' + inst.name + ' >>'}</span>)
+	    pos = close + 2
+	  }
+	  out.push(raw.slice(pos))
+	  return out
+	}
+
+	export function WireCard({ ctx, p }) {
+	  const [open, setOpen] = useState(false)
+	  const byLine = useMemo(() => {
+	    const m = new Map()
+	    for (const inst of p.insts || []) {
+	      if (!m.has(inst.line)) m.set(inst.line, [])
+	      m.get(inst.line).push(inst)
+	    }
+	    return m
+	  }, [p.insts])
+	  const head = (p.lines[0] || '').trim() || (p.isDir ? '目录接线' : '接线')
+	  return (
+	    <div className={'wire-card' + (open ? ' open' : '')}>
+	      <div className="wire-head">
+	        <span className="wire-tag">{p.isList ? '清单' : p.isDir ? '目录' : '接线'}</span>
+	        <code className="wire-summary">{head.length > 72 ? head.slice(0, 72) + '…' : head}</code>
+        <button type="button" className="wire-toggle icon-btn" aria-expanded={open}
+          aria-label={open ? '收起原文' : `展开原文（${p.lines.length} 行）`} title={open ? '收起原文' : `展开原文（${p.lines.length} 行）`}
+          onClick={() => setOpen(o => !o)}><Icon name="chevron" size={16}/></button>
+	      </div>
+	      {open && (
+	        <div className="wire-body">
+	          {p.lines.map((l, i) => (
+	            <div className="wire-line" key={i}>
+	              <span className="ln">{p.first + i}</span>
+	              <code>{wireLineNodes(l, byLine.get(p.first + i), ctx)}</code>
+	            </div>
+	          ))}
+	        </div>
+	      )}
+	    </div>
+	  )
+	}
+~@
+
+`ChunkCard` 的 `useEffect` 监听 `ctx.reveal`：跳转信号每次都带新的 `ts` 时间戳，即使连续两次跳同一个目标，信号引用也会变，effect 必触发一次展开。
+
+## 四、知识卡与散文片
+
+知识卡头部是类型小徽章、标题与可选的全名/`^id` 标签，右上放与实现卡一致的小图标按钮；下面一行是字段 chips（`label · value`）。正文用 `parseProseUnits` 分块交给 `parseProseUnits` 内部的 markdown-it 渲染，因此 note 里的表格、列表、公式和代码围栏与散文页享受同一套排版，note 内的 `[[引用]]` 也按 note 自己的 `fromNote` 精确回填。
+
+显式关系用 `.rel-pill` 小胶囊列出，关系标签放在 `<em>` 里（「取代」「验证」等作者声明的词），目标链接指向另一张知识卡或实现卡。反查列表折在 `<details className="backlinks">` 里，点击某条反查跳回引用它的原句位置（`ref-<cites 下标>`）。
+
+`ProseUnit` 对应散文段切出来的一个顶层块（标题、段落、列表、表格、围栏等），外层固定挂 `id="p-<源行号>"` 锚点。**标题块（`u.heading`）永远保持完整显示**，不随散文视图折叠。普通段落默认展开时**不挂任何按钮**；只有当视图规则把散文调成 `summary` 或 `fold` 时才出现摘要态：浅墨色衬线摘要文字紧接一个行内小 `chevronDown` 胶囊按钮（不用灰底气泡盒），点开后恢复完整 `<RichHtml>` 并在段落右下方放一枚带细边框的 `chevronUp` 收起小方钮回到视图摘要。
+
+<< 知识卡与散文片 >>= @
+	export function NoteCard({ ctx, n, mode = '' }) {
+	  const cardRef = useRef(null)
+	  const [manual, setManual] = useState(null)
+	  useEffect(() => { setManual(null) }, [mode])
+	  const fallback = n.fold === '-' ? 'fold' : 'show'
+	  const m = manual || mode || fallback
+	  const open = m === 'show'
+	  const refs = useMemo(() => ({ notes: ctx.data.notes, chunks: ctx.data.chunks }), [ctx.data])
+	  const units = useMemo(() => parseProseUnits(n.file, n.body, n.bodyBegin, ctx.data.cites, n.idx, refs),
+	                       [ctx.data, n, refs])
+	  useEffect(() => {
+	    if (!ctx.reveal?.at || !cardRef.current) return
+	    const el = document.getElementById(ctx.reveal.at)
+	    if (el && (cardRef.current === el || cardRef.current.contains(el))) setManual('show')
+	  }, [ctx.reveal])
+	  const bookmarked = ctx.bookmarks.some(b => b.kind === 'note' && b.id === n.idx)
+	  const relOut = ctx.model.relOutNote.get(n.idx) || []
+	  const cites = ctx.model.citesNote.get(n.idx) || []
+	  const relIn = ctx.model.relInNote.get(n.idx) || []
+	  const recKeys = noteRecordKeys(ctx, n.idx)
+	  const recs = recKeys.flatMap(k => ctx.model.recordsMap.get(k) || [])
+	  return (
+	    <article className={'note-card note-' + n.syntax} id={'n-' + n.idx}
+	             data-note-type={n.type} data-note-id={n.id} ref={cardRef}>
+	      {n.anchor !== 'n-' + n.idx && <span className="anchor-alias" id={n.anchor}></span>}
+	      <header className="note-head">
+	        <span className="note-badge">{n.typeLabel}</span>
+	        <strong className="note-title">{n.title}</strong>
+	        {n.name && n.name !== n.title ? <code className="note-fullname">{n.name}</code> : null}
+	        {n.id ? <code className="note-bid">^{n.id}</code> : null}
+	        <span className="card-actions">
+          <button type="button" className="fold-btn note-toggle icon-btn" aria-expanded={open} aria-label={open ? '收起知识卡' : '展开知识卡'} title={open ? '收起' : '展开'}
+                  onClick={() => setManual(open ? 'fold' : 'show')}><Icon name="chevron" size={16}/></button>
+	          <a className="icon-btn note-graph" href={ctx.nav.graph('n' + n.idx)} title="在结构图中查看" aria-label="在结构图中查看该知识"><Icon name="network" size={15}/></a>
+	          <button type="button" className={'icon-btn bookmark-btn' + (bookmarked ? ' on' : '')}
+	                  aria-label={bookmarked ? '取消书签' : '加入书签'} aria-pressed={bookmarked}
+	                  onClick={() => ctx.toggleBookmark({ kind: 'note', id: n.idx, title: n.title, slug: n.essaySlug, anchor: 'n-' + n.idx })}>
+	            <Icon name="bookmark" size={15}/>
+	          </button>
+	        </span>
+	      </header>
+	      {n.fields.length > 0 && (
+	        <div className="note-fields">
+	          {n.fields.map(f => (
+	            <span className="note-field" data-field={f.key} data-value={f.value} key={f.key}>{f.label} · {f.value}</span>
+	          ))}
+	        </div>
+	      )}
+	      {open && n.body.length > 0 && (
+	        <div className="note-body">
+	          {units.map(u => <RichHtml key={u.line} html={u.html} className="note-body-unit"/>)}
+	        </div>
+	      )}
+	      {!open && m !== 'summary' && n.body.length > 0 && (
+	        <div className="reading-summary subtle">{plainSummary(n.body, 84)}</div>
+	      )}
+	      {m === 'summary' && <div className="reading-summary">{plainSummary(n.body, 96)}</div>}
+	      {relOut.length > 0 && (
+	        <div className="note-rel">
+	          {relOut.map((r, i) => {
+	            if (r.dstNote) {
+	              const t = ctx.data.notes[r.dst]
+	              if (!t) return null
+	              return <span className="rel-pill" key={i}><em>{r.label}</em><a href={t.essaySlug ? ctx.nav.read(t.essaySlug, 'n-' + t.idx) : undefined}>{t.title}</a></span>
+	            }
+	            const ch = ctx.data.chunks[r.dst]
+	            if (!ch) return null
+	            return <span className="rel-pill" key={i}><em>{r.label}</em><a className="rel-chunk" href={ch.essaySlug ? ctx.nav.read(ch.essaySlug, 'c-' + ch.id) : undefined}>{'<< ' + ch.name + ' >>'}</a></span>
+	          })}
+	        </div>
+	      )}
+	      <TestRecords records={recs}/>
+	      {(cites.length > 0 || relIn.length > 0) && (
+	        <details className="backlinks">
+	          <summary>反查 · {cites.length + relIn.length} 处引用与关联</summary>
+	          <ul>
+	            {cites.map(ct => (
+	              <li key={'c' + ct.id}><a href={ct.essaySlug ? ctx.nav.read(ct.essaySlug, 'ref-' + ct.id) : undefined}>{ct.file} 第 {ct.line} 行</a> <small>{ct.kind === 'soft' ? '提及' : '引用'}</small></li>
+	            ))}
+	            {relIn.map((r, i) => {
+	              const sn = r.srcNote ? ctx.data.notes[r.src] : null
+	              const sc = !r.srcNote ? ctx.data.chunks[r.src] : null
+	              const name = sn ? sn.title : (sc ? sc.name : '')
+	              const href = sn && sn.essaySlug ? ctx.nav.read(sn.essaySlug, 'n-' + sn.idx)
+	                : sc && sc.essaySlug ? ctx.nav.read(sc.essaySlug, 'c-' + sc.id) : undefined
+	              return <li key={'r' + i}><small>关系</small> {href ? <a href={href}>{name}</a> : name} <small>{r.label}</small></li>
+	            })}
+	          </ul>
+	        </details>
+	      )}
+	      <div className="note-src">出处：<code>{n.file} 第 {n.line} 行</code></div>
+	    </article>
+	  )
+	}
+
+	export function ProseUnit({ ctx, u, mode = '' }) {
+	  const [manual, setManual] = useState(null)
+	  useEffect(() => { setManual(null) }, [mode])
+	  const eff = manual || mode || 'show'
+	  useEffect(() => {
+	    if (ctx.reveal?.at === 'p-' + u.line) setManual('show')
+	  }, [ctx.reveal, u.line])
+  const showFull = u.heading || eff === 'show'
+  if (showFull) {
+    return (
+      <div className="prose-unit" id={'p-' + u.line}>
+        <RichHtml html={u.html}/>
+        {manual === 'show' && !u.heading && (mode === 'fold' || mode === 'summary') && (
+          <div className="prose-refold-row">
+            <button type="button" className="prose-refold icon-btn" aria-label="按视图收起" title="按视图收起" onClick={() => setManual(null)}><Icon name="chevronUp" size={14}/></button>
+          </div>
+        )}
+      </div>
+    )
+  }
+  return (
+    <div className="prose-unit folded" id={'p-' + u.line}>
+      <span className="reading-summary prose-fold-text">
+        {eff === 'summary' ? (u.text.length > 96 ? u.text.slice(0, 96) + '…' : u.text) : (u.text.length > 64 ? u.text.slice(0, 64) + '…' : u.text)}
+      </span>
+      <button type="button" className="prose-toggle" aria-expanded="false" aria-label="展开段落" title="展开本段" onClick={() => setManual('show')}><Icon name="chevronDown" size={14}/></button>
+    </div>
+  )
+	}
+
+	export function ProsePiece({ ctx, sourceFile, piece, mode = '', omitH1 = false }) {
+	  const refs = useMemo(() => ({ notes: ctx.data.notes, chunks: ctx.data.chunks }), [ctx.data])
+	  const units = useMemo(() => parseProseUnits(sourceFile, piece.lines, piece.first, ctx.data.cites, -1, refs),
+	                       [sourceFile, piece, ctx.data, refs])
+	  const shown = omitH1 ? units.filter(u => !u.h1) : units
+	  if (!shown.length) return null
+	  return <div className="prose-piece">{shown.map(u => <ProseUnit key={u.line} ctx={ctx} u={u} mode={mode}/>)}</div>
+	}
+~@
+
+## 五、任务面板
+
+`view` 里标了 `index` 的知识类型（以及未声明视图时正文中带 `- [ ]` 清单的类型）有自己的索引页。任务面板只做三件事：字段筛选、「只看未完成」筛选、把勾选项和测试状态并排展示。
+
+「无清单」与「有清单但未勾完」要分清：用 `data-task-done` 三态表达——`"1"` 表示全部勾完，`"0"` 表示至少有一个空框，`"unknown"` 表示这条知识根本没有勾选项。「只看未完成」只保留 `data-task-done="0"` 的行（无清单行也隐藏，和旧实现一致），无清单条目不计入「未完成」条数，避免把设计说明误判成欠账。
+
+<< 任务面板 >>= @
+	const CHECK_RE = /^\s*[-*] \[([ xX])\]\s*(.*)$/
+
+	export function TaskPanel({ ctx, type }) {
+	  const [onlyOpen, setOnlyOpen] = useState(false)
+	  const [filters, setFilters] = useState({})
+	  const tasks = useMemo(() => ctx.data.notes.filter(n => n.type === type), [ctx.data, type])
+	  const label = tasks[0]?.typeLabel || ctx.data.vocab[type] || type
+	  const fieldOptions = useMemo(() => {
+	    const out = []
+	    for (const key of Object.keys(ctx.data.fieldTypes)) {
+	      const vals = new Set()
+	      for (const n of tasks) for (const f of n.fields) if (f.key === key && f.value) vals.add(f.value)
+	      if (vals.size) out.push({ key, label: ctx.data.fieldTypes[key], values: Array.from(vals) })
+	    }
+	    return out
+	  }, [ctx.data, tasks])
+
+	  const rows = tasks.map(n => {
+	    const checks = []
+	    for (const raw of n.body) {
+	      const m = CHECK_RE.exec(raw)
+	      if (m) checks.push({ done: m[1] !== ' ', label: m[2] })
+	    }
+	    const ncheck = checks.length
+	    const ndone = checks.filter(c => c.done).length
+	    const allDone = ncheck > 0 && ncheck === ndone
+	    const doneState = !ncheck ? 'unknown' : allDone ? '1' : '0'
+	    const fmap = new Map(n.fields.map(f => [f.key, f.value]))
+	    const hidden = (onlyOpen && doneState !== '0') ||
+	      Object.keys(filters).some(k => filters[k] && filters[k] !== fmap.get(k))
+	    const recs = noteRecordKeys(ctx, n.idx).flatMap(k => ctx.model.recordsMap.get(k) || [])
+	    const backCount = (ctx.model.citesNote.get(n.idx) || []).length
+	    return { n, checks, doneState, hidden, recs, backCount }
+	  })
+
+	  const nOpen = rows.filter(r => r.doneState === '0').length
+	  const nUnknown = rows.filter(r => r.doneState === 'unknown').length
+
+	  return (
+	    <section className="task-panel" data-index-type={type}>
+	      <div className="task-panel-head">
+	        <div>
+	          <h2>{label}</h2>
+	          <p className="lead">共 {tasks.length} 条{(nUnknown < tasks.length) ? ` · 清单未完成 ${nOpen} 条 · 无清单 ${nUnknown} 条` : ''}</p>
+	        </div>
+	        <div className="task-controls">
+	          {nUnknown < tasks.length && (
+	            <button type="button" className="task-filter" aria-pressed={onlyOpen}
+	                    onClick={() => setOnlyOpen(v => !v)}>{onlyOpen ? '显示全部' : '只看未完成'}</button>
+	          )}
+	          {fieldOptions.map(f => (
+	            <select key={f.key} aria-label={f.label} value={filters[f.key] || ''}
+	                    onChange={e => setFilters(prev => ({ ...prev, [f.key]: e.target.value }))}>
+	              <option value="">{f.label} · 全部</option>
+	              {f.values.map(v => <option key={v} value={v}>{v}</option>)}
+	            </select>
+	          ))}
+	        </div>
+	      </div>
+	      <ul className="task-list">
+	        {rows.filter(r => !r.hidden).map(r => (
+	          <li className="task-item" data-task-done={r.doneState} key={r.n.idx}>
+	            <div className="task-item-head">
+	              <span className="task-state">{r.doneState === '1' ? '[x]' : r.doneState === '0' ? '[ ]' : ''}</span>
+	              <strong>{r.n.title}</strong>
+	            </div>
+	            {r.n.fields.length > 0 && (
+	              <div className="note-fields">
+	                {r.n.fields.map(f => <span className="note-field" key={f.key}>{f.label} · {f.value}</span>)}
+	              </div>
+	            )}
+	            <TestRecords records={r.recs} emptyText=""/>
+	            {r.checks.map((c, i) => <div className="task-check" key={i}>{c.done ? '[x] ' : '[ ] '}{c.label}</div>)}
+	            <div className="task-meta">
+	              {r.n.essaySlug && (
+	                <a href={ctx.nav.read(r.n.essaySlug, 'n-' + r.n.idx)}>出处与反查：第 {r.n.line} 行 ↗</a>
+	              )}
+	              <span>正文引用 {r.backCount} 处</span>
+	            </div>
+	          </li>
+	        ))}
+	      </ul>
+	    </section>
+	  )
+	}
+~@
+
+`rows` 在每次渲染时按当前筛选条件计算一次，几十条知识数据量下直接得结果，不必在筛选条件变化时手动去 `hidden` 每个 `<li>`——React 只把应该出现的节点画进 DOM，测试和屏幕阅读器都不会读到被筛掉的隐藏行。
+
+<< 就地查看浮层 >>= @
+	export function PeekBox({ ctx, citeId }) {
+	  const c = ctx.data.cites[citeId]
+	  if (!c || c.resolved < 0) return null
+	  const n = ctx.data.notes[c.resolved]
+	  if (!n) return null
+	  return (
+	    <aside className="peek" id="peek" role="dialog" aria-label="就地查看知识">
+	      <div className="peek-head">
+	        <span className="note-badge">{n.typeLabel}</span><strong>{n.title}</strong>
+	        <button type="button" className="peek-close icon-btn" aria-label="关闭就地查看" title="关闭" onClick={() => ctx.closePeek(true)}><Icon name="x" size={16}/></button>
+	      </div>
+	      {n.text.trim() ? <p className="peek-body">{n.text.trim()}</p> : null}
+	      <div className="peek-actions">
+	        <a className="peek-open" href={n.essaySlug ? ctx.nav.read(n.essaySlug, 'n-' + n.idx) : ctx.nav.read()} onClick={() => ctx.closePeek(false)}>打开完整位置 ↗</a>
+	        <button type="button" className="peek-back" onClick={() => ctx.closePeek(true)}>回到原段</button>
+	      </div>
+	    </aside>
+	  )
+	}
+~@
+
+file<jsx> cards @
+	<< 富文本容器 >>
+	<< 测试记录与代码体 >>
+	<< 实现与接线卡片 >>
+	<< 知识卡与散文片 >>
+	<< 任务面板 >>
+	<< 就地查看浮层 >>
+~@

@@ -13,10 +13,10 @@ jobs:
       - name: 编译依赖
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config python3 \
-            libcmark-gfm-dev libcmark-gfm-extensions-dev libsource-highlight-dev
+          sudo apt-get install -y build-essential python3 git
 
       # 一条 make：根 Makefile 是手写元层，先 bootstrap 出 tangle/Makefile，再转发。
+      # 阅读器前端用 vendor/web 里的 esbuild 与离线 tarball 打包，不需要 npm install 或 C 解析库。
       - name: 构建
         run: make
 
@@ -37,10 +37,10 @@ jobs:
           node --check tangle/editor/tokenize.js
           node -e "JSON.parse(require('fs').readFileSync('tangle/editor/syntaxes/nw.tmLanguage.json','utf8'))"
 
-      - name: 整站
+      - name: 阅读器与 Markdown 出口
         run: |
           make web md
-          node --check weave/reader.js
+          node --check tangle/build/app.js
           node tests/verify.cjs
 
       - name: 两个实现

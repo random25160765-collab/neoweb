@@ -1,67 +1,40 @@
-# Markdown 子集
+# 原稿切片
 
-tangle 的产物给编译器，weave 的产物给人。给人的那一半要多回答一个问题，编译器从来不问：读者该按什么顺序、以什么密度看到这些东西。
+tangle 的产物给编译器，weave 的产物给读者。早先 weave 在 C++ 里就把散文排成 HTML、把代码染上颜色、把公式和图送进外部进程画好，写下一堆彼此链接的静态页。那样做的好处是关掉浏览器脚本也能读；代价是阅读界面被限制成文档打印件——卡片想按视图折叠、切换阅读预设、在阅读与结构图之间连续切换，都要在拼接字符串时提前猜好。
 
-答案在源文件里：散文在哪、块在哪，作者已经用行排过一遍。所以 weave 的第一步不是渲染，而是把一篇源按行切成两股：散文段与块定义，顺序照原文。这一篇写这一步，以及散文那一股的出口（Markdown → HTML）。
+这一版把分工挪正：**weave 导出数据，浏览器里的阅读器负责排版**。Markdown、代码着色、公式、点阵图和卡片状态都在前端用现代前端栈完成；C++ 只做它掌握得最精确的那件事——按原稿行号把每篇切开，连同块、知识、接线、关系、测试记录一起序列化成一份 JSON，再把编译进二进制的阅读器样式与脚本包成一个自包含的 `index.html`。
 
 ## 一、接线
+
+`weave.cpp` 只留两半：匿名命名空间里的内部助手（切片、块归属、身份、markdown 导出与阅读器数据），以及匿名空间之外的四个公开入口（`build_book`、`weave_md`、`weave`）。清单把内部块全部排在 `匿名收尾` 之前，公开块排在它之后，链接属性一次分清，不靠前置声明补洞。
 
 file<cpp> weave @
 	<< weave 的头 >>
 	<< 读原篇 >>
-	<< 适配层 >>
-	<< 两种节点 >>
 	<< 块落在哪 >>
-	<< 着色 >>
-	<< 一个块 >>
-	<< 接线 >>
-	<< 页面外壳 >>
 	<< 篇的身份 >>
-	<< 站点 >>
-	<< 阅读索引 >>
-	<< 左栏 >>
-	<< 上下章 >>
-	<< 目录页 >>
+	<< 目录 >>
 	<< md 的路 >>
 	<< md 的一页 >>
-	<< 目录 >>
-	<< 一页 >>
-	<< 树的零件 >>
-	<< 命名空间树 >>
-	<< 文件树 >>
-	<< 两棵树 >>
-	<< 跑外部命令 >>
-	<< 图 >>
-	<< 公式 >>
-	<< 增强 >>
-	<< 铺开 >>
 	<< md 铺开 >>
+	<< 阅读器数据 >>
+	<< 匿名收尾 >>
+	<< 目录展开 >>
+	<< 导出 markdown >>
+	<< 铺开 >>
 	<< weave 的尾 >>
 ~@
 
-这一篇只铺前两块砖。块怎么画、页怎么排、目录怎么来，是后面三篇的事。它们各自往这个清单里添名字，添的时候顺序要照顾编译：先有散文，才谈得上散文与块交错。
-
 ## 二、头
 
-第三方头文件只在这个文件里出现。`nw.hpp` 写着"无第三方依赖"，那条规矩由它自己守；两个库都只服务渲染，别的 `.cpp` 不需要知道。
+阅读器的样式与脚本由构建链的 esbuild 先打成 `app.css` / `app.js`，再经 `embed.py` 写成 `reader.hpp` 里的 `STYLE`、`SCRIPT`。C++ 只需要标准库和这组字节，`nw.hpp` 保持无第三方依赖。
 
 << weave 的头 >>= @
 	#include "nw.hpp"
-
-	// 第三方只在这里出现：nw.hpp 的"无第三方依赖"由它自己守。
-	// 两个库各管一半：cmark 管散文，source-highlight 管代码的颜色。
-	#include <cmark-gfm-core-extensions.h>
-	#include <cmark-gfm.h>
-	#ifdef NW_COLOR
-	#include <srchilite/sourcehighlight.h>
-	#endif
 	#include "reader.hpp"
 
 	#include <algorithm>
-	// 增强那一步要起了两个外部引擎：临时文件、popen、waitpid 都在这儿。
 	#include <cstdio>
-	#include <sys/wait.h>
-	#include <unistd.h>
 
 	namespace nw {
 	namespace {
@@ -71,12 +44,12 @@ file<cpp> weave @
 
 `Document` 里没有散文，这是有意为之：散文是原文的形状，AST 只该有结构。把散文复制进 AST，等于给同一段话造两份底本；解析器里改一个字，渲染出来就是另一个版本。
 
-weave 需要的只是每一块吃到哪一行。`line` 与 `end_line` 正是这两个端点，渲染时重读源文件、跳过块区，其余行按原顺序攒成散文段。note（含 Callout）也作为一种片摆回原位，但它的正文行号单独记在 `body_begin` 与 `body_end`：渲染时调 `note_body` 按行号从原稿切出正文，不依赖 AST 里存一份文本。连写糖 `~@ -> << x >>= @` 让前一条 note 的结束行等于后一个 chunk 的起始行，所以切片用排好序的区间和已覆盖水位线，而不是一张起始行到块的表。
+weave 需要的只是每一块吃到哪一行。`line` 与 `end_line` 正是这两个端点，切片时重读源文件、跳过块区，其余行按原顺序攒成散文段。note（含 Callout）也作为一种片摆回原位，但它的正文行号单独记在 `body_begin` 与 `body_end`：取正文时调 `note_body` 按行号从原稿切出正文，不依赖 AST 里存一份文本。连写糖 `~@ -> << x >>= @` 让前一条 note 的结束行等于后一个 chunk 的起始行，所以切片用排好序的区间和已覆盖水位线，而不是一张起始行到块的表。
 
-要摆回去的块有四种，不止一种：`<< x >>= @` 是一块实现，`file ... @` 是一次接线，`dir ... @` 是一个目录的内容，`book ... @` 与 `part ... @` 是书的清单。四种都要按原文排进页面，尤其是接线：读者看接线就是在看这一页的顺序，不能糊成一段散文，而且 `file<hpp> nw @` 里的 `<hpp>` 会被浏览器当成标签。
+要摆回去的片有四种：`Prose`（散文原行）、`Chunk`（一块实现）、`Wire`（一次 `file`/`dir`/`book`/`part` 接线或清单）、`Note`（一张知识块）。顺序就是原文顺序——阅读器不重排，重排是作者在源里已经做过的事。四种片交给前端时各自带着原稿行号，读者从正文跳回源码不会错位。
 
 << 读原篇 >>= @
-	// 一篇源被切成一段一段：散文段、一块实现、或者一次接线。
+	// 一篇源被切成一段一段：散文段、一块实现、一次接线，或一条知识块。
 	// 顺序就是原文顺序——weave 不重排，重排是作者在源里已经做过的事。
 	struct Piece {
 		enum Kind { Prose, Chunk, Wire, Note } kind = Prose;
@@ -177,8 +150,7 @@ weave 需要的只是每一块吃到哪一行。`line` 与 `end_line` 正是这�
 		const DirNode& d = kv.second;
 		splice(kv.first, true, false, d.spans);
 	}
-	// 书与部也是接线的一种：它们的体是清单，既不是散文也不是实现。
-	// 不给 key——清单里没有实例可链，wire_html 照原文排就对了。
+	// 书与部也是接线的一种：它们的体是清单，既不是散文也不是实现，is_list 标出这一点。
 	for (const auto& kv : doc.parts) {
 		const PartDef& p = kv.second;
 		splice(string(), false, true, p.spans);
@@ -192,297 +164,15 @@ weave 需要的只是每一块吃到哪一行。`line` 与 `end_line` 正是这�
 - 散文段连空行一起留。Markdown 靠空行分段、收表格、认列表；先裁掉再渲染，段落会粘成一团。
 - 只收本篇的块。同一个 `Document` 里有全书所有篇的块、所有 file 与 dir，按 `src_file` 滤一道，别的篇的东西不会在这里冒出来。
 - 结束行缺失时不跳。`end_line` 为 0 说明那块没闭合，解析器本该报错；真走到这里就退化成只丢块头那一行，至少不把整篇吞掉。
-- 接线块连头带尾一起收。`file<hpp> nw @` 与 `~@` 都要留在页面上，读者要看见这个产物从哪一行开始接；所以 Wire 那一股存的是整段原文，不是块体。
+- 接线块连头带尾一起收。`file<hpp> nw @` 与 `~@` 都要留在数据里，读者要看见这个产物从哪一行开始接；所以 Wire 那一股存的是整段原文。
 - `+=` 的每一段都要单独摆回原位。一个对象在 `+=` 之后有好几处体，只记最后一对行号会把前面几段当成散文；那几段里有 `file<c> x;` 这类行，按 markdown 渲染就会出问题。所以文件、目录、部、书都记 `spans`，一段一个。
 
-## 四、不自己写 Markdown
+散文段的 `first` 就是它的第一行源行号，前端用 markdown-it 渲染每一段块级节点时把 `token.map[0]` 加上它，就得到 `p-<源行号>` 的段落锚点，不再需要 C++ 在 HTML 里插锚标签。
 
-下一步是把散文段变成 HTML。这里有一个诱惑：既然语法已经这么小，不如顺手写个 Markdown 解析器，零依赖，也完全可控。
+## 四、收尾
 
-不写。理由与勤懒无关：Markdown 的坑（嵌套列表、表格对齐、行内代码里含反引号、链接里含括号）是几十个边界条件，自己写就得一条条踩，而这些坑与这本书要讲的东西无关。用一个成熟的 GFM 解析器，等于把排版正确这件事交出去，把注意力留给顺序与密度，那才是 weave 要回答的问题。
-
-新机器 `make` 之前要装 `libcmark-gfm`，想给代码着色还可以装上 `source-highlight`。这个代价可以接受，因为它只落在构建机上，不落在读者身上。
-
-## 五、适配层：一个递归，两种节点
-
-cmark 给出的是一棵节点树。这里不再做一层自己的 AST，直接把树走成 HTML：块级节点按类型决定标签，行内节点同理。中间不落任何表示，因为没有哪一方需要它。
-
-有一件事要先说：cmark 实现的是 CommonMark，GFM 的那些记号（表格、删除线、任务列表）都是扩展，注册了才认。不注册不报错，表格退化成一段带竖线的文字，`~~x~~` 变成两个波浪线。这种失败不容易发现：页面看起来能用，只是丑。
-
-<< 适配层 >>= @
-	// 散文 → cmark 树。GFM 的扩展要一个个显式注册：不注册时表格退化成段落、
-	// ~~删除~~ 退化成两个波浪线，而"退化"不会报错，只会在页面上留下痕迹。
-	cmark_node* md_tree(const vector<string>& lines) {
-		static bool once = []() {
-			cmark_gfm_core_extensions_ensure_registered();
-			return true;
-		}();
-		(void)once;
-		cmark_parser* p = cmark_parser_new(CMARK_OPT_DEFAULT);
-		for (const char* ext : {"table", "strikethrough"})
-			cmark_parser_attach_syntax_extension(p, cmark_find_syntax_extension(ext));
-		string src = join_lines(lines);
-		cmark_parser_feed(p, src.data(), src.size());
-		cmark_node* tree = cmark_parser_finish(p);
-		cmark_parser_free(p);
-		return tree;
-	}
-
-	// 行内与块级互相调用（一段里有列表、列表项里有强调）：先声明，落盘顺序不必迁就调用顺序。
-	void md_inline(cmark_node* n, std::ostringstream& out);
-	void md_block(cmark_node* n, std::ostringstream& out);
-
-	// cmark 的 literal 对容器节点是 NULL：统一成一个空串，省得每处判空。
-	string inert(const char* s) { return s ? string(s) : string(); }
-
-	void md_blocks(cmark_node* n, std::ostringstream& out) {
-		for (cmark_node* c = cmark_node_first_child(n); c; c = cmark_node_next(c)) md_block(c, out);
-	}
-
-	void md_inlines(cmark_node* n, std::ostringstream& out) {
-		for (cmark_node* c = cmark_node_first_child(n); c; c = cmark_node_next(c)) md_inline(c, out);
-	}
-
-	// 渲染当前段落时由 cite 占位符到 <a> HTML 的对照表：纯字母数字记号不会被 cmark 拆开，
-	// 渲染完这一段就清掉，不进任何全局缓存。
-	void math_text(const string& s, std::ostringstream& out);
-	map<string, string> g_cite_slots;
-	string math_segment(const string& s) {
-		std::ostringstream tmp;
-		math_text(s, tmp);
-		return tmp.str();
-	}
-	void emit_cited_text(const string& s, std::ostringstream& out) {
-		if (g_cite_slots.empty()) {
-			if (s.find('$') == string::npos) out << html_escape(s);
-			else out << math_segment(s);
-			return;
-		}
-		size_t at = 0;
-		while (at < s.size()) {
-			size_t best = string::npos;
-			string slot;
-			for (const auto& kv : g_cite_slots) {
-				size_t p = s.find(kv.first, at);
-				if (p < best) { best = p; slot = kv.first; }
-			}
-			if (best == string::npos) break;
-			string seg = s.substr(at, best - at);
-			if (seg.find('$') == string::npos) out << html_escape(seg);
-			else out << math_segment(seg);
-			out << g_cite_slots[slot];
-			at = best + slot.size();
-		}
-		if (at < s.size()) {
-			string seg = s.substr(at);
-			if (seg.find('$') == string::npos) out << html_escape(seg);
-			else out << math_segment(seg);
-		}
-	}
-
-	string md_html(const vector<string>& lines, int first) {
-		if (is_blank(join_lines(lines))) return string();
-		cmark_node* tree = md_tree(lines);
-		std::ostringstream out;
-		for (cmark_node* n = cmark_node_first_child(tree); n; n = cmark_node_next(n)) {
-			int line = first + cmark_node_get_start_line(n) - 1;
-			out << "<a class=\"passage\" id=\"p-" << line << "\"></a>";
-			md_block(n, out);
-		}
-		cmark_node_free(tree);
-		return out.str();
-	}
-~@
-
-`md_inline` 与 `md_block` 各占一条链，互相调用。它们的内容就是一张对照表：
-
-<< 两种节点 >>= @
-	<< 标记行内公式 >>
-	<< 行内的递归 >>
-	string literal_text(cmark_node* n) {
-		string s;
-		for (cmark_node* c = cmark_node_first_child(n); c; c = cmark_node_next(c)) {
-			string t = cmark_node_get_type_string(c);
-			if (t == "text" || t == "code")
-				s += inert(cmark_node_get_literal(c));
-			else if (t == "softbreak" || t == "linebreak")
-				s += "\n";
-			else
-				s += literal_text(c);
-		}
-		return s;
-	}
-
-	void md_block(cmark_node* n, std::ostringstream& out) {
-		string t = cmark_node_get_type_string(n);
-		if (t == "paragraph") {
-			// 整段就是一条 $$…$$：块级公式，居中单排。
-			string raw = trim(literal_text(n));
-			if (raw.size() > 4 && has_prefix(raw, "$$") && raw.compare(raw.size() - 2, 2, "$$") == 0) {
-				out << "<div class=\"math-block\">" << html_escape(raw) << "</div>\n";
-				return;
-			}
-			out << "<p>";
-			md_inlines(n, out);
-			out << "</p>\n";
-			return;
-		}
-		if (t == "heading") {
-			int lv = cmark_node_get_heading_level(n);
-			if (lv < 1 || lv > 6) lv = 6;
-			out << "<h" << lv << ">"; md_inlines(n, out); out << "</h" << lv << ">\n";
-			return;
-		}
-		if (t == "block_quote") { out << "<blockquote>\n"; md_blocks(n, out); out << "</blockquote>\n"; return; }
-		if (t == "list") {
-			bool ordered = cmark_node_get_list_type(n) == CMARK_ORDERED_LIST;
-			out << (ordered ? "<ol>\n" : "<ul>\n");
-			md_blocks(n, out);
-			out << (ordered ? "</ol>\n" : "</ul>\n");
-			return;
-		}
-		if (t == "item") {
-			// 紧凑列表：只有一个段落时直接出文字，不套 <p>——否则每条都多一层行距。
-			cmark_node* first = cmark_node_first_child(n);
-			out << "<li>";
-			if (first && string(cmark_node_get_type_string(first)) == "paragraph" && !cmark_node_next(first))
-				md_inlines(first, out);
-			else
-				md_blocks(n, out);
-			out << "</li>\n";
-			return;
-		}
-		if (t == "code_block") {
-			// 围栏的 info 只认第一个词：```dot 是图，其余都是例子。
-			const char* info = cmark_node_get_fence_info(n);
-			string fence = info ? info : "";
-			if (fence == "dot" || fence == "graphviz") {
-				out << "<pre class=\"dot\">" << html_escape(inert(cmark_node_get_literal(n))) << "</pre>\n";
-				return;
-			}
-			// 散文里的围栏是例子，不是产物：不着色，只要形状对。
-			out << "<pre class=\"sample\"><code>"
-			    << html_escape(inert(cmark_node_get_literal(n))) << "</code></pre>\n";
-			return;
-		}
-		if (t == "thematic_break") { out << "<hr>\n"; return; }
-		if (t == "html_block") { out << html_escape(inert(cmark_node_get_literal(n))); return; }
-		if (t == "table") {
-			// 表头先出（cmark 里它一定是第一个孩子），其余行进 tbody：
-			// 没有 tbody 时，有些浏览器会把表格内容当成游离节点。
-			cmark_node* h = cmark_node_first_child(n);
-			out << "<table>\n";
-			if (h && string(cmark_node_get_type_string(h)) == "table_header") {
-				md_block(h, out);
-				h = cmark_node_next(h);
-			}
-			out << "<tbody>\n";
-			for (cmark_node* r = h; r; r = cmark_node_next(r)) md_block(r, out);
-			out << "</tbody>\n</table>\n";
-			return;
-		}
-		if (t == "table_header") { out << "<thead><tr>"; md_blocks(n, out); out << "</tr></thead>\n"; return; }
-		if (t == "table_row") { out << "<tr>"; md_blocks(n, out); out << "</tr>\n"; return; }
-		if (t == "table_cell") {
-			// 表头格子与数据格子同一个类型：往上找最近的 table_header / table_row。
-			bool head = false;
-			for (cmark_node* p = cmark_node_parent(n); p; p = cmark_node_parent(p)) {
-				string pt = cmark_node_get_type_string(p);
-				if (pt == "table_header") { head = true; break; }
-				if (pt == "table_row") break;
-			}
-			out << (head ? "<th>" : "<td>");
-			md_inlines(n, out);
-			out << (head ? "</th>" : "</td>");
-			return;
-		}
-		md_blocks(n, out);   // 不认识的容器：至少别丢内容
-	}
-~@
-
-<< 标记行内公式 >>= @
-	// 公式只做标记，不做排版：`$…$` 包一层 span，TeX 原样留在里面。
-	// 排版要一个 TeX 引擎，那是增强篇的事——这里多写一个字都会让它晚一步才看见。
-	void math_text(const string& s, std::ostringstream& out) {
-		size_t at = 0;
-		while (at < s.size()) {
-			size_t a = s.find('$', at);
-			if (a == string::npos) break;
-			if (a > 0 && s[a - 1] == '\\') {   // \$ 是美元符号，不是公式
-				out << html_escape(s.substr(at, a + 1 - at));
-				at = a + 1;
-				continue;
-			}
-			size_t b = s.find('$', a + 1);
-			if (b == string::npos) break;
-			out << html_escape(s.substr(at, a - at));
-			out << "<span class=\"math\">" << html_escape(s.substr(a, b + 1 - a)) << "</span>";
-			at = b + 1;
-		}
-		if (at < s.size()) out << html_escape(s.substr(at));
-	}
-~@
-
-<< 行内的递归 >>= @
-	void md_inline(cmark_node* n, std::ostringstream& out) {
-		string t = cmark_node_get_type_string(n);
-		if (t == "text") {
-			emit_cited_text(inert(cmark_node_get_literal(n)), out);
-			return;
-		}
-		if (t == "softbreak") { out << "\n"; return; }
-		if (t == "linebreak") { out << "<br>\n"; return; }
-		if (t == "code") {
-			out << "<code>" << html_escape(inert(cmark_node_get_literal(n))) << "</code>";
-			return;
-		}
-		if (t == "emph") { out << "<em>"; md_inlines(n, out); out << "</em>"; return; }
-		if (t == "strong") { out << "<strong>"; md_inlines(n, out); out << "</strong>"; return; }
-		if (t == "strikethrough") { out << "<del>"; md_inlines(n, out); out << "</del>"; return; }
-		if (t == "link") {
-			out << "<a href=\"" << html_escape(inert(cmark_node_get_url(n))) << "\">";
-			md_inlines(n, out);
-			out << "</a>";
-			return;
-		}
-		if (t == "image") {
-			// 这本书没有外部图片：出现 <img> 多半是路径写错，宁可显示成一个显眼的记号。
-			out << "<span class=\"miss\">［图：" << html_escape(inert(cmark_node_get_url(n))) << "］</span>";
-			return;
-		}
-		if (t == "html_inline") { out << html_escape(inert(cmark_node_get_literal(n))); return; }
-		md_inlines(n, out);   // 不认识的容器：至少别丢内容
-	}
-
-	// 这一段的纯文字（跨 softbreak 也接上）：只用来判断"整段是不是一条公式"。
-~@
-
-三条取舍：
-
-图片不渲染成 `<img>`。这本书的插图都是代码块与表格，真出现一个图路径，多半是写错了；显示成一个显眼的记号，比页面上一个空图标更容易被发现。
-
-紧凑列表不套 `<p>`。`<li><p>一条</p></li>` 是合法的，但每条都多一层行距；中文列表本来行距就宽，加上这层会散成另一段。
-
-`html_block` 原样透传。散文里写 `<br>`、`<kbd>` 这类小东西，不必先让 Markdown 支持它；透传的代价是作者要自己保证标签配对。
-
-## 六、这一篇到哪为止
-
-到这里，一篇源已经能切成散文段与块的序列，散文段也能变成 HTML 片段。但页还不存在：块怎么画、页怎么排，都还没有。
-
-所以这一篇的验收只到编译这一层：
-
-> 本章前四篇保留了当初逐步编译 `weave.cpp` 的记录。今天还要从后面的篇目装配阅读器。在仓库根目录运行 `make check web`，可以一次检查并排出全书。
-
-```
-python3 bootstrap.py check book/skeleton.nw book/Chapter\ 5/1-markdown.nw
-python3 bootstrap.py tangle -o /tmp/w5 book/skeleton.nw book/Chapter\ 5/1-markdown.nw
-g++ -std=c++17 -Wall -Wextra -Wno-unused-function -I/tmp/w5 -c /tmp/w5/weave.cpp
-```
-
-`-Wno-unused-function` 是施工期间的临时豁免：`md_html` 还没有调用方，等下一篇把块与页接上，这条就不再需要。最终产物里不留这种豁免；构建是严格的，豁免只出现在这一篇还没接完的中间态里。
+`weave 的尾` 只负责把 `nw` 关上；关上匿名命名空间的 `匿名收尾` 块由后面《阅读器数据》一篇定义，紧挨在公开入口之前展开。
 
 << weave 的尾 >>= @
 	}  // namespace nw
 ~@
-
-下一篇画块：序号、锚点、着色，以及这一块落在哪个产物。最后这件事只有树知道。

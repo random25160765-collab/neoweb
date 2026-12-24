@@ -322,7 +322,8 @@ v3 的 `weave` 不再有 `-b`：书的目录是源里的 `book` 结构，跟着 
 		load_results(doc, o);
 		Book book = build_book(doc);
 		int n = o.markdown ? weave_md(doc, book, o.outdir) : weave(doc, book, o.outdir);
-		std::cout << "写出 " << n << " 页\n";
+		if (o.markdown) std::cout << "写出 " << n << " 个 Markdown 文件\n";
+		else std::cout << "写出阅读器到 " << o.outdir << "/index.html（" << n << " 篇）\n";
 		return 0;
 	}
 
@@ -405,7 +406,7 @@ v3 的 `weave` 不再有 `-b`：书的目录是源里的 `book` 结构，跟着 
 			load_results(doc, WATCH_OPTIONS);
 			Book book = build_book(doc);
 			int n = publish_watch(doc, book);
-			std::cout << "已写出 " << n << " 页到 " << WATCH_OUT << "\n" << std::flush;
+			std::cout << "已更新阅读器（" << n << " 篇）到 " << WATCH_OUT << "\n" << std::flush;
 		} catch (Error& e) {
 			// 半成品不赶人出预览：错误打到 stderr，旧页面和端口都继续守着。
 			std::cerr << "重渲染跳过（服务继续）：" << e.where() << "\n" << std::flush;
@@ -422,7 +423,7 @@ v3 的 `weave` 不再有 `-b`：书的目录是源里的 `book` 结构，跟着 
 	}
 
 	int cmd_watch(const Options& o) {
-		if (o.markdown) throw Error("nw", 0, "watch 预览的是 HTML 站，不接 -m");
+		if (o.markdown) throw Error("nw", 0, "watch 预览的是阅读器页面，不接 -m");
 		WATCH_OPTIONS = o;
 		WATCH_INPUTS = o.files;
 		if (WATCH_INPUTS.empty()) {
@@ -443,9 +444,9 @@ v3 的 `weave` 不再有 `-b`：书的目录是源里的 `book` 结构，跟着 
 
 错误与警告都走 `stderr`，前缀分别是 `error:` 与 `warn:`。判定只认 `errors`，警告不改变退出码。这条分工让 `make check` 能"通过，但有话说"：警告照打，构建照过。
 
-打印的是数量，不是一份清单：铺盘的结果是一棵树，逐个报路径会把终端刷成一份目录树；而"一个都没写"这种需要警觉的情况，数量已经说完了。`weave` 报"页"不报"文件"：它写的是给人看的页，和 `tangle` 的产物不是一类东西。
+`tangle` 打印的是写出的文件数，`weave` 打印阅读器收录的篇数（HTML 出口固定是 `outdir/index.html` 一个文件），Markdown 出口打印写出的 `.md` 文件数。不逐个报路径：篇目清单一长会把终端刷成目录树。
 
-`serve` 的根目录默认是 `weave`，看上去像不该有的默契，但它对得上默认的工作流：`serve` 最常见的用途是把我刚铺好的那本书打开看看。真换了目录，命令行会明说。若手上连 HTML 还没生成，或者想边改 `.nw` 边看页面，就用 `watch`：它就是 v2 那条 `nw watch [端口] [目录]` 在 v3 的接法——不再读 `book.yaml`（v3 的目录本来就在源的 `book` 结构里），端口改走统一的 `-p`（默认 8080），输出目录默认 `weave/`，位置参数给篇或目录；不给位置参数时，若当前目录有 `book/` 就收它下面全部 `.nw`，所以裸敲一句 `nw watch` 就能预览整本书。目录展开出来的路径是相对调用目录的形态（`book/main.nw`），与 Makefile 里 `find book -name '*.nw'` 给出的完全一致；`merge` 按这个字符串核对 `essay`，所以 `essay` 里也写同一形态（如 `essay book/main.nw;`，与 `nw init` 生成的模板一致），不要写成裸的 `essay main.nw;` 再指望目录参数替它补前缀。
+`serve` 的根目录默认是 `weave`，看上去像不该有的默契，但它对得上默认的工作流：`serve` 最常见的用途是把我刚铺好的那本书的阅读器打开看看。真换了目录，命令行会明说。若想边改 `.nw` 边看阅读器实时更新，就用 `watch`：它就是 v2 那条 `nw watch [端口] [目录]` 在 v3 的接法——不再读 `book.yaml`（v3 的目录本来就在源的 `book` 结构里），端口改走统一的 `-p`（默认 8080），输出目录默认 `weave/`，位置参数给篇或目录；不给位置参数时，若当前目录有 `book/` 就收它下面全部 `.nw`，所以裸敲一句 `nw watch` 就能预览整本书。目录展开出来的路径是相对调用目录的形态（`book/main.nw`），与 Makefile 里 `find book -name '*.nw'` 给出的完全一致；`merge` 按这个字符串核对 `essay`，所以 `essay` 里也写同一形态（如 `essay book/main.nw;`，与 `nw init` 生成的模板一致），不要写成裸的 `essay main.nw;` 再指望目录参数替它补前缀。
 
 `watch` 的重渲染放在 `serve` 的空闲钩子里，而不是另起线程，有三个直接的好处。第一，重渲染只发生在两次请求之间，不会有请求读到写了一半的 HTML。第二，每次先在内存里走完 `parse → merge → build_book` 才动磁盘：源写坏时错误打到 `stderr`、旧页面原样留着、端口继续守着，改回正确后下一次空闲（半秒内）自动出新页，不用人手动重启。第三，快照记的是“排序后每篇路径 + 各自 mtime”，所以改内容、加一篇、删一篇都能触发；不解析依赖关系只整站重来，是因为几十页的一本书重渲染极快，漏更新一次的代价比省下的时间贵得多。
 
@@ -463,7 +464,7 @@ v3 的 `weave` 不再有 `-b`：书的目录是源里的 `book` 结构，跟着 
 
 > [!case] 输出目录里的另一份笔记
 > area 预览;
-> 把两篇文章排到 `weave/`，再把自己的校读笔记放进 `weave/personal/notes.md`。删去乙篇后刷新。读者希望 `b.html` 消失，笔记还在。如果直接清空输出目录，这两个要求只满足了一个。
+> 把两篇文章排到 `weave/`，再把自己的校读笔记放进 `weave/personal/notes.md`。删去乙篇后刷新。读者希望更新后的单文件里不再出现乙篇，笔记还在。如果直接清空输出目录，这两个要求只满足了一个。
 ^watch-neighbour
 
 [[ 发布预览 ]]<decision> @

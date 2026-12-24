@@ -1,0 +1,301 @@
+# 文档与阅读场景
+
+这一篇 tangle 出 `tangle/app/scenes.jsx`：管理项目文档索引与书签的文档场景、阅读场景，以及阅读页左侧全书目录树。基础卡片全部从《卡片与视图单元》的 `cards.jsx` 导入，这一篇只管场景级布局、目录树与阅读视图状态。
+
+## 一、目录工具
+
+`Book.parts` 是一棵树：`title` 非空的是部，本层散篇在 `files`（存源路径），子部在 `kids`。`SideToc` 按这棵树直接渲染可折叠的树形导航，不再额外铺平成首页表格；`findTrail` 沿树查出当前篇所属的部名链，给正文上方的面包屑用。篇号与「上一篇/下一篇」页脚始终查 `essays`（即 `book.order` 先序），与 `Book` 承诺的页序严格一致。
+
+<< 目录工具 >>= @
+	import React, { useState, useMemo } from 'react'
+	import { Icon } from './icons.jsx'
+	import { ChunkCard, NoteCard, WireCard, ProsePiece, TaskPanel } from './cards.jsx'
+
+	function findTrail(parts, target, trail = []) {
+	  for (const p of parts) {
+	    const next = p.title ? [...trail, p.title] : trail
+	    if (p.files.includes(target)) return next
+	    const found = findTrail(p.kids, target, next)
+	    if (found) return found
+	  }
+	  return null
+	}
+
+	function SideToc({ ctx, parts, currentSlug, onNavigate }) {
+	  const [closed, setClosed] = useState(() => new Set())
+	  const essaysByPath = useMemo(() => new Map(ctx.data.essays.map(e => [e.path, e])), [ctx.data.essays])
+	  const toggle = key => setClosed(prev => {
+	    const next = new Set(prev)
+	    if (next.has(key)) next.delete(key); else next.add(key)
+	    return next
+	  })
+	  const renderLeaf = (f, key) => {
+	    const e = essaysByPath.get(f)
+	    if (!e) return null
+	    const here = e.slug === currentSlug
+	    return (
+	      <a key={key} className={'side-link ft-row ft-leaf' + (here ? ' here' : '')} title={e.title}
+	         href={ctx.nav.read(e.slug)} onClick={onNavigate} aria-current={here ? 'page' : undefined}>
+	        <span className="ft-caret-sp"/><span className="ft-lead-ic"><span className="ft-dot"/></span><span className="ft-label">{e.title}</span>
+	      </a>
+	    )
+	  }
+	  const renderParts = (list, prefix) => list.map((p, i) => {
+	    const key = prefix ? prefix + '-' + i : String(i)
+	    if (!p.title) {
+	      return (
+	        <div className="ft-group" key={key}>
+	          {p.files.map(f => renderLeaf(f, key + ':' + f))}
+	          {renderParts(p.kids, key)}
+	        </div>
+	      )
+	    }
+	    const open = !closed.has(key)
+	    return (
+	      <div className="ft-branch-group" key={key}>
+	        <button type="button" className="ft-row ft-branch" title={p.title} aria-expanded={open} onClick={() => toggle(key)}>
+	          <Icon name="chevron" size={13} className={'ft-caret' + (open ? ' open' : '')}/>
+	          <Icon name="folder" size={14} className="ft-folder"/>
+	          <span className="ft-label">{p.title}</span>
+	        </button>
+	        {open && (
+	          <div className="ft-kids">
+	            {p.files.map(f => renderLeaf(f, key + ':' + f))}
+	            {renderParts(p.kids, key)}
+	          </div>
+	        )}
+	      </div>
+	    )
+	  })
+	  return <div className="side-toc-inner ftree">{renderParts(parts, '')}</div>
+	}
+~@
+
+左栏目录与文件树共用一套树形行语言：章/部是带旋转 chevron 与文件夹图标的分支（点击折叠/展开，`closed` 集合记在根组件里，收起再展开不丢状态），篇是带圆点的叶子；两者图标的列起点与文字起点严格对齐。`.ft-kids` 只画一条 1px 的左侧引导竖线，叶子和子分支统一缩进 13px。长篇名单行省略号截断，完整标题放在 `title` 里，不再出现两三行折行把目录撑得长短不齐。
+
+## 二、文档场景：管理项目文档索引与书签
+
+书库首页退役了——它的目录树阅读页左栏就有，统计数字看一眼也没地方去。原首页真正独有的两样东西各有归处：**「设计取舍索引」「核对记录索引」这类按类型整理的知识清单属于项目文档**，收进顶栏的「文档」场景（`#/docs`）；**书签**（只存在读者浏览器本地）也放进文档左栏，不然删掉首页后书签加了就没处找了。
+
+文档场景布局与阅读页一致：左栏吸顶列「项目文档索引」各分类（`model.catTypes` 里的每一项，右侧带该类型的卡片数量角标）与「书签」列表，主区直接放 `<TaskPanel>`（分类标题、条数摘要、只看未完成与字段筛选都在 `TaskPanel` 里统一生成）。打开 `#/docs` 不带分类名时默认显示第一个索引分类，不再造一张总览首页；一本书若没有任何索引分类，主区给一行说明文字。
+
+路由与兼容：`#/docs` 与 `#/docs/<type>` 是本场景地址（`nav.docs(type)` 生成）；旧的 `#/index/<type>` 仍由外壳接住并渲染本场景且高亮「文档」页签。左栏分类链接挂 `data-index-type` 方便定位与测试，书签行复用 `ft-row` 树形行样式保证行高与对齐一致。
+
+<< 文档场景 >>= @
+	export function DocsScene({ ctx, type }) {
+	  const { data, model, nav } = ctx
+	  const cats = useMemo(() => {
+	    const counts = new Map()
+	    for (const n of data.notes) counts.set(n.type, (counts.get(n.type) || 0) + 1)
+	    return [...model.catTypes].map(([t, label]) => ({ type: t, label: label + '索引', count: counts.get(t) || 0 }))
+	  }, [data.notes, model.catTypes])
+	  const selType = cats.some(c => c.type === type) ? type : (cats[0]?.type || '')
+
+	  return (
+	    <div className="docs-layout">
+	      <aside className="docs-side" aria-label="项目文档与书签">
+	        {cats.length > 0 && <div className="doc-group-label">项目文档索引</div>}
+	        {cats.map(c => (
+	          <a key={c.type} className={'doc-cat ft-row ft-leaf' + (c.type === selType ? ' here' : '')}
+	             data-index-type={c.type} title={c.label} href={nav.docs(c.type)}>
+	            <span className="ft-lead-ic"><Icon name="file" size={14} className="ft-file-ic"/></span>
+	            <span className="ft-label">{c.label}</span>
+	            <small className="ft-count">{c.count}</small>
+	          </a>
+        ))}
+        {ctx.bookmarks.length > 0 && (
+          <>
+            <div className="doc-group-label bm-label">书签 · {ctx.bookmarks.length}</div>
+            {ctx.bookmarks.map(b => (
+              <a className="doc-bm ft-row ft-leaf" key={b.kind + ':' + b.id} title={b.title}
+                 href={b.slug ? nav.read(b.slug, b.anchor) : nav.read()}>
+                <span className="ft-lead-ic"><Icon name="bookmark" size={13} className="ft-file-ic"/></span>
+                <span className="ft-label">{b.title}</span>
+              </a>
+            ))}
+          </>
+        )}
+      </aside>
+      <main className="docs-main">
+        {selType ? (
+          <TaskPanel ctx={ctx} type={selType}/>
+        ) : (
+          <div className="doc-empty">
+            <h1>项目文档</h1>
+            <p className="lead">{ctx.bookmarks.length
+              ? '这本书还没有知识索引，可以从左侧书签跳回正文位置。'
+              : '这本书还没有知识索引。作者在 view 里声明 index 规则、或知识卡带勾选清单时，索引会自动出现在这里。'}</p>
+          </div>
+        )}
+      </main>
+    </div>
+  )
+}
+~@
+
+## 三、阅读场景与视图工具条
+
+阅读页三栏：左侧全书目录（当前篇高亮），中间正文流，右侧本篇目录（散文里的二三级标题 + 本篇实现块清单）。窄屏时右侧先退出，再窄时左侧收进「目录」抽屉按钮。
+
+阅读视图工具条只在 `data.views.length > 0` 时出现（没有声明 `view` 的书不再显示一条空下拉）。工具条状态存两个 React state：`sel`（下拉框值，`''` 或字符串下标）与 `overrides`（按类型覆盖对象），用 `localStorage` 键 `nw.view.<书名>` 持久化成 `[viewName, overrides]`——存名字不存下标，作者日后调整预设顺序也不会错位。
+
+`resolveMode(type)` 的优先级：先看 `overrides[type]`（空串 `'随视图'` 不覆盖），再看当前预设里该类型的非 `index` 规则，都没有就返回 `''` 交给卡片默认。`index` 规则刻意不进正文折叠（与旧实现一致）：`index` 的意思是「放到文档场景作索引展示」，由文档场景左栏分类列表和 `nav.docs` 链接承接。
+
+散文里二三级标题在右栏索引里的锚点用 `p-<源行号>`：`parseProseUnits` 给每个顶层块的外层 div 也写 `id="p-<源行号>"`，标题行的行号正好等于它那个顶层块的起始行，所以右栏点下去命中的是标题所在块的外层 div，直接滚到位。
+
+<< 阅读场景 >>= @
+	export function ReaderScene({ ctx, slug }) {
+	  const { data, model, nav } = ctx
+	  const page = model.pagesBySlug.get(slug)
+	  const localKey = 'nw.view.' + data.title
+	  const [viewState, setViewState] = useState(() => {
+	    try {
+	      const [name, ov] = JSON.parse(ctx.store(localKey) || '["",{}]')
+	      const idx = data.views.findIndex(v => v.name === name)
+	      return { sel: idx >= 0 ? String(idx) : '', ov: ov && typeof ov === 'object' ? ov : {} }
+	    } catch { return { sel: '', ov: {} } }
+	  })
+	  const [drawer, setDrawer] = useState(false)
+	  const saveView = (sel, ov) => {
+	    setViewState({ sel, ov })
+	    const idx = Number(sel)
+	    const name = sel !== '' && data.views[idx] ? data.views[idx].name : ''
+	    ctx.store(localKey, JSON.stringify([name, ov]))
+	  }
+	  const selIdx = viewState.sel === '' ? -1 : Number(viewState.sel)
+	  const activeView = selIdx >= 0 ? data.views[selIdx] : null
+	  const viewRules = useMemo(() => {
+	    const m = new Map()
+	    if (activeView) for (const r of activeView.rules) if (r.mode !== 'index' && !m.has(r.key)) m.set(r.key, r.mode)
+	    return m
+	  }, [activeView])
+	  const resolveMode = type => viewState.ov[type] || viewRules.get(type) || ''
+
+	  const sideTypes = useMemo(() => {
+	    const out = [['prose', '散文'], ['chunk', '程序块']]
+	    const seen = new Set(['prose', 'chunk'])
+	    for (const n of data.notes) if (!seen.has(n.type)) { seen.add(n.type); out.push([n.type, n.typeLabel]) }
+	    return out
+	  }, [data])
+
+	  const headings = useMemo(() => {
+	    const out = []
+	    for (const p of page?.pieces || []) {
+	      if (p.kind !== 'prose') continue
+	      p.lines.forEach((l, i) => {
+	        const m = /^(#{2,3})\s+(.+?)\s*#*$/.exec(l)
+	        if (m) out.push({ level: m[1].length, text: m[2], id: 'p-' + (p.first + i) })
+	      })
+	    }
+	    return out
+	  }, [page])
+
+	  const chunkPieces = useMemo(() => (page?.pieces || []).filter(p => p.kind === 'chunk'), [page])
+
+	  if (!page) {
+	    return <main className="page-wrap"><h1>没有这一篇</h1><p><a href={nav.read()}>回到阅读</a></p></main>
+	  }
+	  const idxInBook = data.essays.findIndex(e => e.slug === slug)
+	  const prev = idxInBook > 0 ? data.essays[idxInBook - 1] : null
+	  const next = idxInBook >= 0 && idxInBook + 1 < data.essays.length ? data.essays[idxInBook + 1] : null
+	  const trail = findTrail(data.parts, page.path) || []
+	  const firstProseIdx = page.pieces.findIndex(p => p.kind === 'prose')
+	  const lineParam = Number(ctx.route.query.get('line')) || 0
+	  const atParam = ctx.route.query.get('at') || ''
+
+	  return (
+	    <div className="read-layout">
+	      <aside className={'toc-side' + (drawer ? ' open' : '')} aria-label="全书目录">
+	        <a className="toc-book-title" href={nav.read()}>{data.title}</a>
+	        <SideToc ctx={ctx} parts={data.parts} currentSlug={slug} onNavigate={() => setDrawer(false)}/>
+	      </aside>
+	      <main className="reader-main" style={{ fontSize: ctx.fontSize + 'px' }}>
+	        <div className="reader-top-meta">
+          <button type="button" className="icon-btn drawer-btn" aria-label="打开全书目录" title="全书目录" onClick={() => setDrawer(o => !o)}><Icon name="menu" size={18}/></button>
+          <span className="pos">{idxInBook >= 0 ? String(idxInBook + 1).padStart(2, '0') : '—'} / {data.essays.length}</span>
+          <span className="essay-path">{page.path}</span>
+          <span className="font-tools">
+            <button type="button" className="icon-btn" title="减小字号" aria-label="减小字号" onClick={() => ctx.resizeFont(-1)}>A−</button>
+            <button type="button" className="icon-btn" title="增大字号" aria-label="增大字号" onClick={() => ctx.resizeFont(1)}>A+</button>
+          </span>
+	        </div>
+	        {trail.length > 0 && <div className="breadcrumb">{trail.map(t => <span key={t}>{t}</span>)}</div>}
+	        <h1 className="essay-title">{page.title}</h1>
+
+	        {data.views.length > 0 && (
+	          <div className="view-bar">
+	            <label className="view-label">阅读视图
+	              <select className="view-select" aria-label="阅读视图" value={viewState.sel}
+	                      onChange={e => saveView(e.target.value, {})}>
+	                <option value="">完整原稿</option>
+	                {data.views.map((v, i) => <option key={v.name} value={String(i)}>{v.name}</option>)}
+	              </select>
+	            </label>
+            <details className="preferences">
+              <summary aria-label="按类型调整" title="按类型调整"><Icon name="sliders" size={16}/></summary>
+	              <div className="pref-grid">
+	                {sideTypes.map(([type, label]) => (
+	                  <label key={type}><span>{label}</span>
+	                    <select data-type={type} aria-label={label + '显示方式'} value={viewState.ov[type] || ''}
+	                            onChange={e => saveView(viewState.sel, { ...viewState.ov, [type]: e.target.value })}>
+	                      <option value="">随视图</option>
+	                      <option value="show">展开</option>
+	                      <option value="summary">摘要</option>
+	                      <option value="fold">收起</option>
+	                    </select>
+	                  </label>
+	                ))}
+	              </div>
+	            </details>
+	            <button type="button" className="reset-view icon-btn" aria-label="恢复原稿" title="恢复原稿（重置视图偏好）" onClick={() => saveView('', {})}><Icon name="rotateCcw" size={15}/></button>
+	          </div>
+	        )}
+
+	        <div className="essay-body">
+	          {page.pieces.map((p, i) => {
+	            if (p.kind === 'prose') return <ProsePiece key={'p' + i} ctx={ctx} sourceFile={page.path} piece={p} mode={resolveMode('prose')} omitH1={i === firstProseIdx}/>
+	            if (p.kind === 'chunk') {
+	              const c = data.chunks[p.id]
+	              if (!c) return null
+	              const isTarget = atParam === 'c-' + c.id
+	              return <ChunkCard key={'c' + i} ctx={ctx} c={c} seq={p.seq} mode={resolveMode('chunk')} traceLine={isTarget ? lineParam : 0}/>
+	            }
+	            if (p.kind === 'note') {
+	              const n = data.notes[p.idx]
+	              if (!n) return null
+	              return <NoteCard key={'n' + i} ctx={ctx} n={n} mode={resolveMode(n.type)}/>
+	            }
+	            return <WireCard key={'w' + i} ctx={ctx} p={p}/>
+	          })}
+	        </div>
+
+        <nav className="pager" aria-label="上下篇">
+          {prev ? <a className="pager-prev" href={nav.read(prev.slug)}>← {prev.title}</a> : <span/>}
+          {next ? <a className="pager-next" href={nav.read(next.slug)}>{next.title} →</a> : <span/>}
+	        </nav>
+	      </main>
+	      <aside className="rail-side" aria-label="本篇索引">
+	        <div className="rail-inner">
+	          <strong>本篇目录</strong>
+	          {headings.map(h => (
+	            <a key={h.id + h.text} className={'rail-link lv' + h.level} href={nav.read(slug, h.id)}>{h.text}</a>
+	          ))}
+	          {chunkPieces.length > 0 && <strong className="rail-chunks-title">代码块 · {chunkPieces.length}</strong>}
+	          {chunkPieces.map(p => {
+	            const c = data.chunks[p.id]
+	            return c ? <a key={p.id} className="rail-link item" href={nav.read(slug, 'c-' + p.id)}>{c.name}</a> : null
+	          })}
+	        </div>
+	      </aside>
+	    </div>
+	  )
+	}
+~@
+
+`viewState.sel` 恢复时若书里的 `views` 名字不在存下的 `viewName` 中，`idx` 为 `-1` 自动退回 `''`（完整原稿）。`sel` 变回 `''` 时 `activeView` 为 `null`，`viewRules` 为空表，`resolveMode` 只看 `overrides`——「完整原稿」下读者仍可以用「按类型调整」单独收起某一类，这就是两层选择的意义。
+
+file<jsx> scenes @
+	<< 目录工具 >>
+	<< 文档场景 >>
+	<< 阅读场景 >>
+~@

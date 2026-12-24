@@ -1,10 +1,10 @@
 # 预览
 
-`weave` 写完盘，页就能直接双击打开：样式和脚本就在旁边，链接是相对的，`file://` 下没有一处要联网。`serve` 存在的理由有两条，都不算必须。
+`weave` 写完盘，产物就是一个 `index.html`：样式、脚本和数据全在里面，链接走 hash 路由（`index.html#/read/…`），`file://` 双击直开、断网可读。`serve` 存在的理由主要是**预览**和**改稿热更新**。
 
-第一条：双击打开会让浏览器把每一页当成独立文档，地址栏里是 `file:///…/1-types.html`，刷新一次就是重新读盘，而读者想要的是用一条 URL 走遍全书。第二条：`file://` 下的相对链接在个别浏览器里会触发沙箱警告，读者第一次看到会以为是这本书的问题。工具的产物不该逼人替它解释环境。
+一条 hash 地址就能在书库、阅读、源码、结构、图谱之间连续切换，不会整页刷新丢状态。而 `watch` 每半秒检查一次源文件改动、在临时目录重渲染并原子换入 `index.html` 时，浏览器需要知道磁盘上的新版出来了——`serve` 因此多提供一条轻量路由 `GET /__version`：只回 `index.html` 的修改时间戳和字节数这几十个字节，阅读器在 HTTP 下每秒问一次，发现版本变了才重新拉页面解析数据、原地替换 React 状态，页签和滚动位置都保留。直接双击 `file://` 打开时浏览器不轮询。
 
-所以 `serve` 很薄：把一个目录摆到回环地址上，只认 GET。它不改一个字节的 HTML，也不是部署服务器。重渲染不在 `serve` 里——那是 `watch` 通过空闲钩子（`on_idle`）做的事；`serve` 只管把磁盘上此刻的字节发出去，并保证浏览器刷新拿到的是刚写出的那一版，不是缓存里的上一版。
+所以 `serve` 很薄：把一个目录摆到回环地址上，只认 GET。除了 `/__version` 这一个探针外，它不改一个字节的文件内容，也不是部署服务器。重渲染不在 `serve` 里——那是 `watch` 通过空闲钩子（`on_idle`）做的事；`serve` 只管把磁盘上此刻的字节发出去，并保证浏览器拿到的是刚写出的那一版，不是缓存里的上一版。
 
 ## 一、接线
 
@@ -255,6 +255,17 @@ file<cpp> serve @
 		try {
 			if (path.empty())
 				body = "路径不合法（含 .. 或编码问题）：不提供\n", code = 404;
+			else if (r.path == "/__version") {
+				// 给阅读器前端的轻量探针：index.html 的 mtime 与字节数变了就说明 watch 出了新版。
+				string index = root + "/index.html";
+				if (!std::filesystem::is_regular_file(index)) {
+					body = "0\n";
+					code = 404;
+				} else {
+					auto t = std::filesystem::last_write_time(index).time_since_epoch().count();
+					body = std::to_string(t) + ":" + std::to_string(std::filesystem::file_size(index)) + "\n";
+				}
+			}
 			else if (!std::filesystem::is_regular_file(path)) {
 				if (path == root + "/index.html")
 					body = index_page(root), type = "text/html; charset=utf-8";

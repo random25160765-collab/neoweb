@@ -15,18 +15,18 @@ The book *is* the tool. Its source lives in `book/`, and the programs in its pag
 Ubuntu / Debian:
 
 ```sh
-sudo apt-get install build-essential pkg-config \
-  libcmark-gfm-dev libcmark-gfm-extensions-dev \
-  libsource-highlight-dev python3
+sudo apt-get install build-essential python3 git
 ```
 
 macOS:
 
 ```sh
-brew install pkg-config cmark-gfm source-highlight
+brew install python git
 ```
 
-`libcmark-gfm` is required — without it there is no prose. `source-highlight` is optional: pages still render, code just loses its colours. `graphviz` and KaTeX (fetched by `make deps`) are optional too: without them `dot` fences and `$…$` math stay on the page as source text, and nothing else breaks.
+The `nw` binary uses only the C++17 standard library and POSIX sockets: no `libcmark-gfm`, `source-highlight`, or `graphviz` CLI is needed. Markdown (`markdown-it`), syntax colours (`highlight.js`), math (KaTeX) and DOT layout (inlined Graphviz WASM) all render in the browser.
+
+The reader frontend is bundled offline with the vendored esbuild binary (`vendor/web/esbuild`, Linux x64) and sha512-verified npm tarballs under `vendor/web/` — no `npm install` or network access is required. On macOS or other architectures, point `ESBUILD` at your esbuild binary (e.g. `npm install -g esbuild` then `make ESBUILD=$(command -v esbuild)`).
 
 ## Quick start
 
@@ -34,13 +34,15 @@ brew install pkg-config cmark-gfm source-highlight
 git clone https://github.com/random25160765-collab/neoweb.git
 cd neoweb
 make              # expand tangle/, build tangle/build/nw
-make web          # render the whole book into weave/
-make serve        # weave, serve http://localhost:8080/, and re-weave on source edits
+make web          # build the single-file reader weave/index.html
+make serve        # serve http://localhost:8080/ and hot-update without reload on edits
 ```
 
 `make` on a fresh clone is all you need. The hand-written `Makefile` at the repo root does exactly three things: find the sources, bootstrap `tangle/Makefile` with the Python port on first run, and forward every target. The real rules live in `tangle/Makefile`, which is itself a product of the book.
 
-Open `weave/index.html` directly. Copy the entire `weave/` directory to share the book. Search, source navigation and references work offline. The text, contents and structure trees remain readable with JavaScript disabled.
+Open `weave/index.html` directly (about 8 MB with embedded Latin and Chinese fonts, self-contained). Share just this one HTML file. It opens straight into the Reader (book outline tree in the left sidebar). Alongside it are Docs (project knowledge indexes such as decisions and checklists, plus your bookmarks), Source (file tree and line provenance), and Structure (relation map with namespace tree sidebar). Full-text search (`Ctrl K`) and view presets all work offline.
+
+The reader is a React app with client-side rendering, so **JavaScript must be enabled**. For plain-text review or archiving, `make md` writes the `weave-md/` mirror.
 
 Try [the example with two horizontal rules](book/Appendix%20B/fragment.nw). Press Ctrl K or ⌘ K, search for `fragment::rule`, then follow the link to `examples/fragment.c`. The two calls to `print_rule();` have different output line numbers. Follow either origin link to reach the same line in the manuscript.
 
@@ -63,12 +65,12 @@ make web
 | `make install` | copy the binary into `~/.local/bin` (override with `PREFIX=/usr/local`) |
 | `make check` | source checks only: duplicate definitions, unresolvable references, mount conflicts, unreachable chunks |
 | `make test` | run bootstrap and integration tests covering project creation, the tutorial, C examples, knowledge references and structural diffs |
-| `make web` | render one HTML page per chapter, ordered by the `book` structure in the source |
+| `make web` | export structured book JSON and bundle it with the React reader into one `weave/index.html` |
 | `make md` | export the same source as Markdown, mirroring the book's directory layout |
-| `make serve` | one-command preview: `nw watch` weaves the site, serves `http://localhost:8080/` (with `Cache-Control: no-store`), and re-weaves when `.nw` sources change. Port in use: `make serve PORT=8081`; serve an existing HTML folder without weaving via `nw serve [dir]` |
+| `make serve` | one-command preview: `nw watch` writes `weave/index.html`, serves `http://localhost:8080/` (`Cache-Control: no-store`), and re-weaves on source edits; the app polls `/__version` and swaps data in place without reloading or losing position. Port in use: `make serve PORT=8081`; static mapping via `nw serve [dir]` |
 | `make crosscheck` | compare independent Python and C++ outputs byte for byte in fresh directories |
 | `make grammar` | generate the TextMate grammar for the editor |
-| `make deps` | install the editor plugin's three Node packages and fetch KaTeX into `tangle/vendor/` |
+| `make deps` | install the editor plugin's three Node packages only (reader frontend deps are vendored in `vendor/web/`) |
 | `make ext` | symlink the plugin into your extensions directory (dev install) |
 | `make vsix` | package the plugin as `tangle/nw-<version>.vsix` |
 | `make clean` | remove all build products (`tangle/`, `weave/`, `weave-md/`) |
@@ -104,8 +106,9 @@ Explain the choice in Markdown.
 book/            manuscript, grammar, implementation, reader and examples
 bootstrap.py     the bootstrap port: first run and crosscheck reference
 Makefile         hand-written meta layer: find sources, bootstrap once, forward
-tangle/          products: sources, Makefile, examples/, editor/, build/nw
-weave/           one page per essay plus contents, structure, source and references
+vendor/web/      offline frontend build inputs: esbuild binary, sha512-locked tarballs, fonts, graphviz module
+tangle/          products: sources, app/ (JSX/CSS), Makefile, examples/, editor/, build/nw
+weave/           single-file reader index.html (styles, script and book data inlined)
 weave-md/        products: Markdown, mirroring the book's directory layout
 trace/           early discussions and drafts, outside the build
 tests/           CLI, site and browser tests
@@ -119,7 +122,7 @@ Make changes in `book/`. The build regenerates `tangle/`, `weave/` and `weave-md
 
 Chapter 5 covers [interactions](book/Chapter%205/reader.nw) and [styling](book/Chapter%205/appearance.nw). The [design file](assets/Neoweb.fig) contains five desktop frames and three mobile frames exported from rendered pages with OpenPencil. Text and navigation are editable. Illustrations, code listings and some controls use image layers.
 
-Run `make web md && node tests/verify.cjs` to check anchors, Markdown navigation, source text and line origins. With `playwright-core` and the corresponding Chromium installed, run `node tests/browser.cjs` to check offline interactions, mobile layout and reading with JavaScript disabled.
+Run `make web md && node tests/verify.cjs` to check payload line origins against `tangle/` and Markdown mirror links. With `playwright-core` and its Chromium installed, run `NODE_PATH=<dir-with-playwright-core> node tests/browser.cjs` to check offline interactions, view presets, math and DOT rendering, peek popovers, test-record escaping, mobile layout and `watch` live reload.
 
 ## Editor plugin
 

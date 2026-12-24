@@ -1,298 +1,406 @@
-# 增强：公式与图
+# 浏览器里的散文排版
 
-前四篇排出来的页面已经能读，但有两样东西在页面上还只是原文：`$…$` 里的公式，和 ```dot 围栏里的图。这属于引擎的问题，不属于排版：TeX 要一个 TeX 排版器，DOT 要一个图布局器，两样都不该长在 `weave` 里。
+旧 weave 在 C++ 里用 cmark-gfm 把散文转成 HTML，再在写盘前跑 node 调 KaTeX、跑系统 `dot` 做增强。前端全渲染之后，这一步整个搬进浏览器：这一篇 tangle 出的 `tangle/app/markdown.js` 是前端唯一负责把原稿文字变成 HTML 字符串的模块，组件层只管状态和交互。
 
-所以这一篇做的是后处理：weave 先把标记写进 HTML，再由这一步把标记换成结果。多了一层步骤，换来三件事：渲染失败时读者还能看见自己写的那行源；两个引擎都是可选的，缺了不影响整页；以及顺序，只有一页的全部标记都落齐，才能一次算完。
+交给成熟库的理由和从前一样：Markdown 的表格对齐、嵌套列表、反引号与括号嵌套有几十个边界条件，不在书稿里重造。变的只是它运行的位置——从编译期的一次性渲染，变成浏览器里按需渲染，状态留在 React 手里。
 
-老读者会认出这是 v2 的 `enhance`。v3 重写时它跟着一起丢了，这一篇把它接回来。
+## 一、语言与高亮
 
-## 一、标记长什么样
+highlight.js 按需注册本书实际用到的语言，不把整份语言包（上百种语言）塞进单文件。`hljsName` 把 C++ 传来的产物后缀（`cpp`、`h`、`py`、`js`、`make` 等）翻成 highlight.js 的语言名；查不到表就返回空串，调用方退回纯文本，绝不因为代码样式抛错。
 
-后处理要认的只有三种字面量，写死在两处：散文那一侧（`1-markdown`）写出来，这一侧认进去。
+分行高亮是这一块最容易写错的地方：如果连续代码里有一段多行注释，`hljs` 给出的 HTML 里 `<span class="hljs-comment">` 会跨越好几行，天真地 `split('\n')` 会把后几行截在没有标签的裸文本里、把前半行的标签留成未闭合。下面的 `splitHighlighted` 在扫描时维护一个当前打开的标签栈：遇到换行，先把开着的标签按逆序关上，换行后再按原顺序重新打开。行数因此严格等于原行数，每行 HTML 各自闭合。
 
-```
-<pre class="dot">…</pre>
-<span class="math">$…$</span>
-<div class="math-block">$$…$$</div>
-```
+`highlightLines` 的输入数组用 `null` 标出实例行占位（普通行传字符串）。遇到 `null` 时切出前面的连续普通段去着色，实例行那一格留 `null`，由组件层填链接内容。这样即使实例行前后都有多行注释，也不会把注释颜色串到实例链接上，且循环遇到 `null` 显式前进一步，不会原地打转。
 
-定界符不剥掉。`<span class="math">` 里留着 `$…$`：万一 KaTeX 不认这个式子，页面上显示的就是作者写下的那串 TeX，而不是一句"渲染失败"。信息在任何一步都不该比上一步少，这是整本书对降级的要求。
+<< 高亮工具 >>= @
+	import hljs from 'highlight.js/lib/core'
+	import hlC from 'highlight.js/lib/languages/c'
+	import hlCpp from 'highlight.js/lib/languages/cpp'
+	import hlPy from 'highlight.js/lib/languages/python'
+	import hlJs from 'highlight.js/lib/languages/javascript'
+	import hlTs from 'highlight.js/lib/languages/typescript'
+	import hlCss from 'highlight.js/lib/languages/css'
+	import hlXml from 'highlight.js/lib/languages/xml'
+	import hlBash from 'highlight.js/lib/languages/bash'
+	import hlMake from 'highlight.js/lib/languages/makefile'
+	import hlJson from 'highlight.js/lib/languages/json'
+	import hlMd from 'highlight.js/lib/languages/markdown'
+	import hlRust from 'highlight.js/lib/languages/rust'
+	import hlGo from 'highlight.js/lib/languages/go'
+	import hlJava from 'highlight.js/lib/languages/java'
 
-## 二、跑一次外部命令
+	hljs.registerLanguage('c', hlC)
+	hljs.registerLanguage('cpp', hlCpp)
+	hljs.registerLanguage('python', hlPy)
+	hljs.registerLanguage('javascript', hlJs)
+	hljs.registerLanguage('typescript', hlTs)
+	hljs.registerLanguage('css', hlCss)
+	hljs.registerLanguage('xml', hlXml)
+	hljs.registerLanguage('bash', hlBash)
+	hljs.registerLanguage('makefile', hlMake)
+	hljs.registerLanguage('json', hlJson)
+	hljs.registerLanguage('markdown', hlMd)
+	hljs.registerLanguage('rust', hlRust)
+	hljs.registerLanguage('go', hlGo)
+	hljs.registerLanguage('java', hlJava)
 
-两个引擎都是命令行程序，所以先要一个"喂进去、读回来"的函数。
-
-这里不用两根管道加手写 `fork`：`dot` 与 `node` 都是先读完再吐，临时文件足够；而两向管道一旦子进程先写满缓冲区就会互等，那个 bug 只在图特别大的时候出现。临时文件慢一点，但不会在某个人的机器上偶发死锁。
-
-<< 跑外部命令 >>= @
-	// 把一次外部过滤接成函数：喂进临时文件，从管道读回来。
-	// 不用两根管道手写 fork：dot 与 node 都是"先读完再吐"，而两向管道
-	// 在子进程先写满缓冲区时会互等——那个 bug 只在图特别大时出现。
-	bool run_filter(const string& command, const string& input, string& out) {
-		char name[] = "/tmp/nw-enh-XXXXXX";
-		int fd = mkstemp(name);
-		if (fd < 0) return false;
-		bool ok = true;
-		size_t at = 0;
-		while (at < input.size()) {
-			ssize_t n = write(fd, input.data() + at, input.size() - at);
-			if (n <= 0) {
-				ok = false;
-				break;
-			}
-			at += static_cast<size_t>(n);
-		}
-		close(fd);
-		out.clear();
-		if (ok) {
-			string line = command + " < " + name;
-			FILE* p = popen(line.c_str(), "r");
-			if (!p) {
-				ok = false;
-			} else {
-				char buf[4096];
-				size_t n = 0;
-				while ((n = fread(buf, 1, sizeof buf, p)) > 0) out.append(buf, n);
-				ok = pclose(p) == 0;
-			}
-		}
-		std::remove(name);
-		return ok;
-	}
-~@
-
-`popen` 只给一个方向，所以输入走文件、输出走管道，一句话就够，不需要 `fork` 与 `dup2` 的四段样板。
-
-## 三、图：交给 dot
-
-一张图 = 一段 DOT 源。把它喂给 `dot -Tsvg`，取回 SVG，剥掉 XML 声明，嵌进页面。
-
-有一处必须做而容易忘：同页两张图会给节点起一样的 id。dot 不知道这一页还有别的图，两张图里的 `id="node1"` 撞在一起，第二张的箭头就会指到第一张的节点上，表现为图二永远画不对，而图二的源明明没写错。所以每张图的 `id="…"` 与 `url(#…)` 都加上 `g<序号>_` 前缀；两处都得加，只加一处等于没加。
-
-<< 图 >>= @
-	// 在 key 之后统一插一段前缀：id="x" → id="g0_x"，url(#x) → url(#g0_x)。
-	string prefix_after(const string& s, const string& key, const string& pre) {
-		string out;
-		size_t at = 0;
-		for (;;) {
-			size_t p = s.find(key, at);
-			if (p == string::npos) {
-				out += s.substr(at);
-				return out;
-			}
-			out += s.substr(at, p + key.size() - at);
-			out += pre;
-			at = p + key.size();
-		}
+	export function escapeHtml(s) {
+	  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 	}
 
-	// 一张图：dot 出 SVG，只取 <svg> 那一段（XML 声明与生成器注释都丢掉）。
-	bool dot_svg(const string& src, int k, string& out) {
-		string text;
-		if (!run_filter("dot -Tsvg", src, text)) return false;
-		size_t a = text.find("<svg");
-		size_t b = text.rfind("</svg>");
-		if (a == string::npos || b == string::npos || b < a) return false;
-		string body = text.substr(a, b + 6 - a);
-		string pre = "g" + std::to_string(k) + "_";
-		body = prefix_after(body, "id=\"", pre);
-		body = prefix_after(body, "url(#", pre);
-		out = "<figure class=\"diagram\">" + body + "</figure>";
-		return true;
-	}
-~@
-
-`prefix_after` 用字符串扫描而不是正则：要改的只有两处字面前缀，`std::regex` 又慢又难读，为这两处不值得。
-
-图是内联的，不是 `<img src="x.svg">`：看图不必再去找一份单独的 SVG 文件，也不依赖服务。
-
-## 四、公式：交给 KaTeX，但要 MathML
-
-公式走 KaTeX，用它的 MathML 输出，不用默认的 HTML 输出。理由很实际：HTML 输出要配一份 CSS 和六十来个字体文件，一页就背上几兆，页面上到处是 `katex` 的类名；MathML 是浏览器原生认的标记，一个式子几百字节，页面仍然是一份自包含的文件。
-
-代价是排版细节跟着浏览器走，不再由 KaTeX 说了算。这个代价换来"拷到哪儿都能看"，值得。
-
-KaTeX 只在构建时用一次：它的 JS 在 `tangle/vendor/`（`make deps` 取的，不进仓库），`weave` 起一个 node 进程，把这一页所有公式一次算完。一个式子起一个进程，一页二十个式子就是二十次 `exec`，没有必要。
-
-<< 公式 >>= @
-	string html_unescape(const string& s) {
-		string out;
-		for (size_t i = 0; i < s.size(); ++i) {
-			if (s[i] != '&') {
-				out.push_back(s[i]);
-				continue;
-			}
-			if (s.compare(i, 4, "&lt;") == 0) { out += '<'; i += 3; }
-			else if (s.compare(i, 4, "&gt;") == 0) { out += '>'; i += 3; }
-			else if (s.compare(i, 5, "&amp;") == 0) { out += '&'; i += 4; }
-			else if (s.compare(i, 6, "&quot;") == 0) { out += '"'; i += 5; }
-			else if (s.compare(i, 5, "&#39;") == 0) { out += '\''; i += 4; }
-			else out.push_back(s[i]);
-		}
-		return out;
+	const LANG_MAP = {
+	  c: 'c', h: 'c', cpp: 'cpp', cc: 'cpp', cxx: 'cpp', hpp: 'cpp', cu: 'cpp',
+	  py: 'python', python: 'python', js: 'javascript', jsx: 'javascript', mjs: 'javascript', cjs: 'javascript',
+	  ts: 'typescript', tsx: 'typescript', css: 'css', html: 'xml', xml: 'xml', svg: 'xml',
+	  sh: 'bash', bash: 'bash', make: 'makefile', makefile: 'makefile', json: 'json',
+	  md: 'markdown', markdown: 'markdown', rs: 'rust', go: 'go', java: 'java',
 	}
 
-	// 一条式子一行：\x02 是块级、\x03 是行内，\x01 分隔。MathML 里不会出现这三个字符，
-	// 所以不必在这一侧写一个 JSON 解析器。
-	static const char* KATEX_JS = R"JS(
-	// require 只把 "./" 开头的当路径，其余全当模块名去 node_modules 里找——
-	// 传进来的是一条普通路径，所以要先解析成绝对路径。
-	const katex = require(require("path").resolve(process.argv[2]));
-	let src = "";
-	process.stdin.on("data", (d) => (src += d));
-	process.stdin.on("end", () => {
-	  const parts = src.split("\x01");
-	  const out = parts.map((one) => {
-	    const display = one.charCodeAt(0) === 2;
-	    const tex = one.slice(1);
-	    try {
-	      return katex.renderToString(tex, { output: "mathml", displayMode: display, throwOnError: true });
-	    } catch (e) {
-	      return "";
+	export function hljsName(lang) {
+	  return LANG_MAP[lang] || (hljs.getLanguage(lang) ? lang : '')
+	}
+
+	export function highlightCode(text, lang) {
+	  const name = hljsName(lang)
+	  if (!name || !text) return escapeHtml(text)
+	  try {
+	    return hljs.highlight(text, { language: name, ignoreIllegals: true }).value
+	  } catch {
+	    return escapeHtml(text)
+	  }
+	}
+
+	export function splitHighlighted(html, count) {
+	  const out = []
+	  const stack = []
+	  let cur = ''
+	  const re = /(<span[^>]*>|<\/span>|\n)/g
+	  let at = 0, m
+	  while ((m = re.exec(html)) !== null) {
+	    cur += html.slice(at, m.index)
+	    at = re.lastIndex
+	    if (m[1] === '\n') {
+	      cur += stack.slice().reverse().map(() => '</span>').join('')
+	      out.push(cur)
+	      cur = stack.join('')
+	    } else {
+	      cur += m[1]
+	      if (m[1].startsWith('</')) stack.pop()
+	      else stack.push(m[1])
 	    }
-	  });
-	  process.stdout.write(out.join("\x01"));
-	});
-	)JS";
+	  }
+	  cur += html.slice(at)
+	  if (cur.length) out.push(cur)
+	  return out.length === count ? out : null
+	}
 
-	struct MathItem {
-		string tex;
-		bool display = false;
-	};
-
-	// 一次进程算完一页的公式。返回 false 表示"这条路走不通"，调用方保留原文。
-	bool katex_many(const vector<MathItem>& items, vector<string>& out, const string& vendor) {
-		if (!std::filesystem::exists(vendor + "/package.json")) return false;
-		// 模板必须把 XXXXXX 留在最后：mkstemp 只认这个后缀，多一个 .js 就返回 -1，
-		// 而 -1 在这里的表现是"公式全都不渲染"，看起来像 KaTeX 不认那些式子。
-		char script[] = "/tmp/nw-katex-XXXXXX";
-		int fd = mkstemp(script);
-		if (fd < 0) return false;
-		string js = KATEX_JS;
-		bool ok = write(fd, js.data(), js.size()) == static_cast<ssize_t>(js.size());
-		close(fd);
-		if (!ok) {
-			std::remove(script);
-			return false;
-		}
-		string input;
-		for (size_t i = 0; i < items.size(); ++i) {
-			if (i) input.push_back('\x01');
-			input.push_back(items[i].display ? '\x02' : '\x03');
-			input += items[i].tex;
-		}
-		string text;
-		ok = run_filter("node '" + string(script) + "' '" + vendor + "'", input, text);
-		std::remove(script);
-		if (!ok) return false;
-		out.clear();
-		size_t at = 0;
-		for (;;) {
-			size_t sep = text.find('\x01', at);
-			out.push_back(text.substr(at, sep == string::npos ? string::npos : sep - at));
-			if (sep == string::npos) break;
-			at = sep + 1;
-		}
-		return out.size() == items.size();
+	export function highlightLines(texts, lang) {
+	  const out = new Array(texts.length).fill(null)
+	  let i = 0
+	  while (i < texts.length) {
+	    if (texts[i] === null) { i++; continue }
+	    let j = i
+	    while (j < texts.length && texts[j] !== null) j++
+	    const slice = texts.slice(i, j)
+	    const parts = splitHighlighted(highlightCode(slice.join('\n') + '\n', lang), slice.length)
+	    for (let k = 0; k < slice.length; k++)
+	      out[i + k] = parts ? parts[k] : escapeHtml(slice[k])
+	    i = j
+	  }
+	  return out
 	}
 ~@
 
-`html_unescape` 是必须的：`weave` 把 TeX 写进 HTML 时做了转义，喂给 KaTeX 之前要还原，否则 `x < y` 到了 KaTeX 手里成了 `x &lt; y`，它会当成关系符的三个字符去排版。
+`splitHighlighted` 的正则只用一个捕获组包住三种分支（开 span、闭 span、换行），这样 `m[1]` 在换行命中时就是 `'\n'`，不会落到 `undefined` 分支里。末尾若还有没遇上换行的残余字符串才补最后一行，恰好等于原行数时不会多出一行空行。
 
-定界符要剥。标记里留着 `$`，喂给 KaTeX 之前必须剥掉：`$` 是这本书的定界符，在 KaTeX 眼里却是数学里的一个字符，不剥就会渲染成一个美元符号加一串错误。这也是标记里保留原文的代价：留着是为了失败时给人看，不是为了给引擎看。
+## 二、公式、引用与代码围栏
 
-只认五个常见实体，认不出就原样留着：TeX 里出现奇怪实体时，宁可让 KaTeX 报错，也不要猜错。
+公式在 markdown-it 里分两条规则：
 
-## 五、一次扫描，一次重建
+- 行内规则同时认 `$…$` 与 `$$…$$`（同一行内的双美元按块级 `displayMode` 排），跳过前一个是反斜杠的 `\$`；
+- 块规则认行首 `$$` 起、到行尾或后续某行 `$$` 止的整段公式，产出 `math_block` token，进分块流程，因此块级公式同样有自己的 `p-<源行号>` 锚点。
 
-两处替换都是开标记到闭标记，而"非贪婪"在手写扫描里就是闭标记取最近的那一个。所以先把所有区间收集齐，再一遍重建字符串；每换一处就重建全文是 O(n·m)，一页几十个公式就是几十遍全页扫描。
+KaTeX 用 `output: 'html'` 加 `katex-slim.css`（woff2 字体内嵌）：版式稳定、带完整 TeX 字体轮廓。`throwOnError: true` 外面套 `try/catch`：式子写错时返回转义后的原始 `$…$` 字符串，失败时显示的内容比成功前一个字不少。
 
-认不出就填回原文：一个写错的公式不该让整页变成一个空位。
+`dot` / `graphviz` 围栏的渲染规则只吐一个 `<div class="dot-slot" data-src="…"></div>`，DOT 源经 `encodeURIComponent` 编码放进 `data-src`（编码结果不含引号、尖括号或 `&`，属性绝对安全）。真正的图由 React 的 `<RichHtml>` 组件找到这些槽位、用 portal 挂 `<DotGraph>` 去读 `data-src` 异步画。槽位自带源文本，就算页面多处图块顺序变化，也不会张冠李戴。
 
-<< 增强 >>= @
-	struct Gap {
-		size_t a = 0;      // 开标记的起点
-		size_t b = 0;      // 闭标记的终点（开区间）
-		string html;       // 换成什么
-	};
+引用占位符不能靠 markdown-it 的 inline 规则接：默认的 `text` 规则会把普通字符一路吞到下一个标点或空格，中文句子里占位符前后的汉字都是普通字符，`NWCITE…` 会被整段吞进一个 `text` token 里而根本轮不到后面的规则。所以改用 markdown-it 的 `core` 规则挂在 `inline` 规则之后：遍历所有 `inline` token 的 `children`，把含占位符的 `text` token 精确切开、换成 `nw_cite` token，同时核对键在当前 `slots` 表里确实存在才替换——作者手写的同形字符串不会被误吞。
 
-	// vendor 是 KaTeX 的目录（`tangle/vendor/katex`）。空着或不存在时，
-	// 公式那条路直接放弃——页面照旧，读者看到的是原始 TeX。
-	string enhance_page(const string& html, const string& vendor) {
-		vector<Gap> gaps;
+<< Markdown 插件 >>= @
+	import MarkdownIt from 'markdown-it'
+	import katex from 'katex'
 
-		// ---- 一、公式：行内与块级一起收，一次进程 ----
-		vector<MathItem> items;
-		vector<Gap> mgaps;
-		for (size_t at = 0; at < html.size();) {
-			size_t span = html.find("<span class=\"math\">", at);
-			size_t block = html.find("<div class=\"math-block\">", at);
-			bool is_block = block != string::npos && (span == string::npos || block < span);
-			size_t p = is_block ? block : span;
-			if (p == string::npos) break;
-			string open = is_block ? "<div class=\"math-block\">" : "<span class=\"math\">";
-			string close = is_block ? "</div>" : "</span>";
-			size_t a = p + open.size();
-			size_t b = html.find(close, a);
-			if (b == string::npos) break;
-			mgaps.push_back({p, b + close.size(), string()});
-			// KaTeX 吃的是纯 TeX：`$` 是这本书的定界符，到了它手里会被当成数学里的字符。
-			string tex = trim(html_unescape(html.substr(a, b - a)));
-			if (is_block) {
-				if (tex.size() > 4 && has_prefix(tex, "$$") && tex.compare(tex.size() - 2, 2, "$$") == 0)
-					tex = trim(tex.substr(2, tex.size() - 4));
-			} else if (tex.size() > 2 && tex[0] == '$' && tex.back() == '$') {
-				tex = trim(tex.substr(1, tex.size() - 2));
-			}
-			items.push_back({tex, is_block});
-			at = b + close.size();
-		}
-		vector<string> rendered;
-		if (!items.empty() && !vendor.empty() && katex_many(items, rendered, vendor)) {
-			for (size_t i = 0; i < mgaps.size(); ++i) {
-				if (rendered[i].empty()) continue;   // 这个式子 KaTeX 也不认：留原文
-				mgaps[i].html = items[i].display ? "<div class=\"math-block\">" + rendered[i] + "</div>"
-				                               : "<span class=\"math\">" + rendered[i] + "</span>";
-				gaps.push_back(mgaps[i]);
-			}
-		}
+	export function renderKatex(tex, display) {
+	  try {
+	    return katex.renderToString(tex, { output: 'html', displayMode: display, throwOnError: true, strict: false })
+	  } catch {
+	    return escapeHtml(display ? '$$' + tex + '$$' : '$' + tex + '$')
+	  }
+	}
 
-		// ---- 二、图：一张一张来，编号就是 id 前缀 ----
-		int k = 0;
-		for (size_t at = 0; at < html.size();) {
-			const string open = "<pre class=\"dot\">";
-			size_t p = html.find(open, at);
-			if (p == string::npos) break;
-			size_t a = p + open.size();
-			size_t b = html.find("</pre>", a);
-			if (b == string::npos) break;
-			string svg;
-			if (dot_svg(html_unescape(html.substr(a, b - a)), k, svg)) {
-				gaps.push_back({p, b + 6, svg});
-				++k;
-			}
-			at = b + 6;
-		}
+	let currentSlots = new Map()
 
-		// ---- 三、按位置重排，一遍重建 ----
-		std::sort(gaps.begin(), gaps.end(), [](const Gap& x, const Gap& y) { return x.a < y.a; });
-		string out;
-		size_t cut = 0;
-		for (const Gap& g : gaps) {
-			if (g.a < cut) continue;   // 区间重叠（公式里有图？）：先到先得
-			out += html.substr(cut, g.a - cut);
-			out += g.html;
-			cut = g.b;
-		}
-		out += html.substr(cut);
-		return out;
+	function mathInlineRule(state, silent) {
+	  const src = state.src, pos = state.pos
+	  if (src[pos] !== '$' || (pos > 0 && src[pos - 1] === '\\')) return false
+	  const display = src[pos + 1] === '$'
+	  const open = display ? 2 : 1
+	  const end = src.indexOf(display ? '$$' : '$', pos + open)
+	  if (end < 0 || end === pos + open) return false
+	  if (src[end - 1] === '\\') return false
+	  if (!silent) {
+	    const token = state.push('math_inline', 'math', 0)
+	    token.content = src.slice(pos + open, end)
+	    token.markup = display ? '$$' : '$'
+	    token.meta = { display }
+	  }
+	  state.pos = end + open
+	  return true
+	}
+
+	function mathBlockRule(state, startLine, endLine, silent) {
+	  const start = state.bMarks[startLine] + state.tShift[startLine]
+	  const max = state.eMarks[startLine]
+	  if (start + 2 > max || state.src.slice(start, start + 2) !== '$$') return false
+	  let firstRest = state.src.slice(start + 2, max)
+	  let nextLine = startLine + 1
+	  let tex = null
+	  if (firstRest.endsWith('$$') && firstRest.trim().length >= 2) {
+	    tex = firstRest.slice(0, firstRest.length - 2).trim()
+	  } else {
+	    while (nextLine < endLine) {
+	      const a = state.bMarks[nextLine] + state.tShift[nextLine], b = state.eMarks[nextLine]
+	      const line = state.src.slice(a, b)
+	      if (line.trimEnd().endsWith('$$')) {
+	        tex = state.src.slice(start + 2, a + line.lastIndexOf('$$')).trim()
+	        break
+	      }
+	      nextLine++
+	    }
+	  }
+	  if (tex === null) return false
+	  if (silent) return true
+	  const token = state.push('math_block', 'math', 0)
+	  token.block = true
+	  token.content = tex
+	  token.map = [startLine, nextLine + 1]
+	  token.markup = '$$'
+	  state.line = nextLine + 1
+	  return true
+	}
+
+	export const md = new MarkdownIt({ html: true, linkify: false, typographer: false })
+
+	md.block.ruler.before('paragraph', 'math_block', mathBlockRule)
+	md.inline.ruler.before('text', 'math_inline', mathInlineRule)
+	md.core.ruler.after('inline', 'nw_cite_split', state => {
+	  if (!currentSlots.size) return
+	  for (const t of state.tokens) {
+	    if (t.type !== 'inline' || !t.children) continue
+	    const next = []
+	    for (const ch of t.children) {
+	      if (ch.type !== 'text' || !ch.content.includes('NWCITE')) { next.push(ch); continue }
+	      let last = 0
+	      for (const m of ch.content.matchAll(/NWCITE\d+QZ\d+X[Q]*/g)) {
+	        if (!currentSlots.has(m[0])) continue
+	        if (m.index > last) {
+	          const seg = new state.Token('text', '', 0)
+	          seg.content = ch.content.slice(last, m.index)
+	          next.push(seg)
+	        }
+	        const tt = new state.Token('nw_cite', '', 0)
+	        tt.content = m[0]
+	        next.push(tt)
+	        last = m.index + m[0].length
+	      }
+	      if (last === 0) next.push(ch)
+	      else if (last < ch.content.length) {
+	        const seg = new state.Token('text', '', 0)
+	        seg.content = ch.content.slice(last)
+	        next.push(seg)
+	      }
+	    }
+	    t.children = next
+	  }
+	})
+	md.renderer.rules.nw_cite = (tokens, idx) => currentSlots.get(tokens[idx].content) || ''
+	md.renderer.rules.math_inline = (tokens, idx) => {
+	  const t = tokens[idx]
+	  return `<span class="math">${renderKatex(t.content, !!t.meta?.display)}</span>`
+	}
+	md.renderer.rules.math_block = (tokens, idx) =>
+	  `<div class="math-block">${renderKatex(tokens[idx].content, true)}</div>`
+	md.renderer.rules.fence = (tokens, idx) => {
+	  const t = tokens[idx]
+	  const info = (t.info || '').trim().split(/\s+/)[0]
+	  if (info === 'dot' || info === 'graphviz')
+	    return `<div class="dot-slot" data-src="${encodeURIComponent(t.content)}"></div>`
+	  return `<pre class="sample"><code class="hljs">${highlightCode(t.content, info)}</code></pre>`
+	}
+	md.renderer.rules.image = (tokens, idx) =>
+	  `<span class="img-note">［图：${escapeHtml(tokens[idx].attrGet('src') || '')}］</span>`
+~@
+
+`mathBlockRule` 多行分支里取区间用 `state.src.slice(start + 2, a + line.lastIndexOf('$$'))`：`a` 是闭合行行首字节偏移，`line.lastIndexOf('$$')` 是闭合标记在该行的位置，两者相加正好落在闭合 `$$` 的开头，`slice` 出来就是不含定界符的正文。中间多行原样保留换行，KaTeX 对换行敏感的环境（如矩阵）因此不丢结构。
+
+## 三、引用回填与顶层分块
+
+这一节把原先 C++ `md_html_cites` 的替换算法平移到 JS。关键点三个：
+
+1. 只处理属于本篇、且 `fromNote` 匹配的引用（散文传 `-1`，note 正文传该 note 的下标）。解析器本来就没有把行内代码或围栏里的 `[[…]]` 记进 `cites`，所以这里只按表替换，代码示例里的记号天然原样保留。
+2. 一行有多个引用时按列号从右往左替换。先按原列号试，对不上时退回到当前片段里最后一个匹配（`lim` 限制不越过右边已替换的位置），整行全部找齐才落笔；任何一处找不到就放弃这一行，宁可不链也不错位。
+3. 渲染交给 `md.renderer.render` 时把 `currentSlots` 指向本次的映射表，`try/finally` 保证算完清空。
+
+分块按 markdown-it token 流里 `level === 0` 且非 `_close`、非 `inline` 的 token 切开：这样段落、标题、列表、表格、引用块、围栏各自成组（列表整组算一个单位，不会把列表项拆散），组的第一行源行号就是 `firstLine + group[0].map[0]`。React 组件拿这组 HTML 包上 `<div id="p-行号">` 的壳，视图规则对散文的展开/摘要/收起就能按段独立生效。
+
+<< 引用回填与分块 >>= @
+	const textEncoder = new TextEncoder()
+	const textDecoder = new TextDecoder()
+
+	function byteOffsetToCharIndex(raw, byteOffset) {
+	  if (byteOffset <= 0) return 0
+	  const bytes = textEncoder.encode(raw)
+	  if (byteOffset >= bytes.length) return raw.length
+	  return textDecoder.decode(bytes.subarray(0, byteOffset)).length
+	}
+
+	function citeHtml(c, refs) {
+	  const notes = refs.notes, chunks = refs.chunks
+	  const text = c.alias ? c.alias : c.target
+	  let label = escapeHtml(text)
+	  if (c.targetKind === 'chunk') label = '&lt;&lt; ' + escapeHtml(text) + ' &gt;&gt;'
+	  if (c.resolved < 0) {
+	    if (c.kind === 'block') return `<span class="kref-miss" title="找不到这个块引用目标">${escapeHtml(c.token)}</span>`
+	    return escapeHtml(c.token)
+	  }
+	  let slug = '', href = '', anchor = ''
+	  if (c.targetKind === 'note') {
+	    const n = notes[c.resolved]
+	    if (!n || !n.essaySlug) return `<span class="kref-plain">${label}</span>`
+	    if (!c.alias) label = escapeHtml(n.title)
+	    slug = n.essaySlug
+	    anchor = 'n-' + c.resolved
+	    href = `#/read/${slug}?at=${anchor}`
+	  } else {
+	    const ch = chunks[c.resolved]
+	    if (!ch || !ch.essaySlug) return `<span class="kref-plain">${label}</span>`
+	    slug = ch.essaySlug
+	    anchor = 'c-' + c.resolved
+	    href = `#/read/${slug}?at=${anchor}`
+	  }
+	  const cls = 'kref kref-' + c.kind + (c.targetKind === 'note' ? ' kref-note' : '')
+	  const kw = c.kind === 'soft' ? '提及' : (c.kind === 'block' ? '块引用' : '引用')
+	  return `<a id="ref-${c.id}" class="${cls}" href="${href}" data-cite="${c.id}" data-target-kind="${c.targetKind}" title="${kw} · 跳到目标">${label}</a>`
+	}
+
+	export function replaceCites(lines, firstLine, cites, fromNote, sourceFile, refs) {
+	  const here = []
+	  for (const c of cites) {
+	    if (c.file !== sourceFile || c.fromNote !== fromNote) continue
+	    if (c.line < firstLine || c.line >= firstLine + lines.length) continue
+	    here.push(c.id)
+	  }
+	  const slots = new Map()
+	  if (!here.length) return { mod: lines, slots }
+	  const mod = lines.slice()
+	  for (let i = 0; i < lines.length; i++) {
+	    const row = here.filter(id => cites[id].line === firstLine + i)
+	    if (!row.length) continue
+	    row.sort((a, b) => cites[a].col - cites[b].col)
+	    const raw = lines[i]
+	    let work = raw
+	    const keys = row.map((id, j) => {
+	      let key = `NWCITE${j}QZ${i}X`
+	      while (raw.includes(key)) key += 'Q'
+	      return key
+	    })
+	    const pos = new Array(row.length).fill(-1)
+	    let back = work.length
+	    let ok = true
+	    for (let j = row.length - 1; j >= 0; j--) {
+	      const c = cites[row[j]]
+	      const charCol = byteOffsetToCharIndex(raw, c.col - 1)
+	      let found = -1
+	      if (c.col >= 1 && charCol + c.token.length <= back && work.slice(charCol, charCol + c.token.length) === c.token) {
+	        found = charCol
+	      } else {
+	        let p = 0
+	        while (p >= 0) {
+	          p = work.indexOf(c.token, p)
+	          if (p < 0 || p + c.token.length > back) break
+	          found = p
+	          p += 1
+	        }
+	      }
+	      if (found < 0) { ok = false; break }
+	      pos[j] = found
+	      back = found
+	    }
+	    if (!ok) continue
+	    for (let j = row.length - 1; j >= 0; j--) {
+	      work = work.slice(0, pos[j]) + keys[j] + work.slice(pos[j] + cites[row[j]].token.length)
+	      slots.set(keys[j], citeHtml(cites[row[j]], refs))
+	    }
+	    mod[i] = work
+	  }
+	  return { mod, slots }
+	}
+
+	function groupTokens(tokens) {
+	  const groups = []
+	  let cur = null
+	  for (const t of tokens) {
+	    if (t.level === 0 && !t.type.endsWith('_close') && t.type !== 'inline') {
+	      cur = [t]
+	      groups.push(cur)
+	    } else if (cur) {
+	      cur.push(t)
+	    }
+	  }
+	  return groups
+	}
+
+	export function parseProseUnits(sourceFile, lines, firstLine, cites, fromNote, refs) {
+	  if (!lines.some(l => l.trim())) return []
+	  const { mod, slots } = replaceCites(lines, firstLine, cites, fromNote, sourceFile, refs)
+	  currentSlots = slots
+	  try {
+	    const tokens = md.parse(mod.join('\n'), {})
+	    const groups = groupTokens(tokens)
+	    const out = []
+	    let cursor = 0
+	    for (const g of groups) {
+	      const rel = g[0].map ? g[0].map[0] : cursor
+	      cursor = g[g.length - 1].map ? g[g.length - 1].map[1] : rel + 1
+	      const html = md.renderer.render(g, md.options, {})
+	      const div = document.createElement('div')
+	      div.innerHTML = html
+	      const text = (div.textContent || '').replace(/\s+/g, ' ').trim()
+	      out.push({ line: firstLine + rel, html, text, h1: g[0].type === 'heading_open' && g[0].tag === 'h1', heading: g[0].type === 'heading_open' })
+	    }
+	    return out
+	  } finally {
+	    currentSlots = new Map()
+	  }
+	}
+
+	export function plainSummary(lines, max = 96) {
+	  const text = lines.join(' ')
+	    .replace(/```[\s\S]*?```/g, ' ')
+	    .replace(/\[\[([^\]|]*\|)?([^\]]+)\]\]/g, '$2')
+	    .replace(/[`*_>#]/g, '')
+	    .replace(/\s+/g, ' ')
+	    .trim()
+	  return text.length > max ? text.slice(0, max) + '…' : text
 	}
 ~@
 
-`vendor` 是一条构建约定，不从书的路径推：KaTeX 由 `make deps` 放在 `tangle/vendor/katex`，而书在 `book/` 下，两者之间没有可推的关系。写死一条路径，比编一条假的推导链诚实；真要换位置，改的是构建规则，这一行也得跟着改，两处本来就该一起改。
+`replaceCites` 逐行 `row` 用 `cites[id]` 取记录，所以要求 `cites` 数组的下标等于 `c.id`——载荷里 `cites` 正是按 `0..N-1` 顺序写出的，`id` 就是下标，两者恒等。
 
-## 六、这一篇往哪儿接
+另外注意回退查找时的 `while (p >= 0)`：JS 的 `String.prototype.indexOf` 找不到时返回 `-1`，循环终止条件与 `p + c.token.length > back` 边界一起写在 `break` 里，避免 `p` 停在 `-1` 再 `+1` 变成 `0` 死循环。上面代码里 `p = work.indexOf(...)` 后若 `p < 0` 立即 `break`，因此每轮 `p` 都严格前进。
 
-四块都有了名字，但这一段代码不开自己的文件：它落在 `weave.cpp` 里，接在 `<< 一页 >>` 之后、`<< 铺开 >>` 之前，顺序是硬要求，`enhance_page` 要在 `weave` 之前定义。头文件也在 `weave` 的头里统一加（`unistd.h`、`sys/wait.h`、`cstdio`），这一篇只管函数。
-
-真正的调用点在下一篇：`weave` 每写完一页，先过一遍这里，再落盘。
+file<js> markdown @
+	<< 高亮工具 >>
+	<< Markdown 插件 >>
+	<< 引用回填与分块 >>
+~@

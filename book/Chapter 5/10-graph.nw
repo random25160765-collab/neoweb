@@ -1,0 +1,384 @@
+# 结构与全局检索
+
+这一篇把剩余两个块（`图谱场景` 与 `搜索弹窗`）定义出来，收进上一篇的 `file<jsx> explore`。顶栏的「结构」场景（内部路由仍沿用 `#/graph`，原关系图谱）把原来的「引用」图与 v4 知识关系合成一张图：同一个节点空间里既有代码块也有知识卡，边有实例化依赖、显式关系和正文引用三种，读者在一个地方就能看清「谁依赖它、它解释什么、谁在正文里提到它」。
+
+## 一、图谱场景
+
+节点编号带类型前缀：代码块是 `c<下标>`，知识卡是 `n<下标>`。两类对象的数组下标都从 0 开始，裸数字编号会把第 3 块代码和第 3 条知识混成同一个节点——前缀一字之差，歧义就没有了。
+
+边统一收成 `{ from, to, label, kind, rel }` 列表并去重（同一对节点之间同一种边只画一条线，多出来的关系词合并进节点卡的小字里）：
+
+- `inst`：实现块实例化另一个实现块（实线，关系标签「实例化」）；
+- `rel`：作者在源里显式写下的关系（实线，标签取 `relationTypes` 里作者声明的词）；
+- `cite`：一张知识卡的正文引用了另一张知识卡或实现块（虚线，标签「提及/引用」）。散文正文里的引用没有单一源节点（`fromNote` 为 `-1`），不画成假连线，改在下方详情区按条列出「哪一篇第几行提到它」，点击直达原句。
+
+三栏布局与曲线连接：左栏「来自」是被选中节点的入边邻居，中栏是深靛蓝实底的当前节点卡，右栏「指向」是出边邻居。曲线不用力导向模拟——三栏固定网格 + 三次贝塞尔曲线在文学化知识图里更好读：位置稳定、不抖动、谁连向谁一眼可追。坐标在 `useLayoutEffect` 里从卡片 `getBoundingClientRect()` 量出来，减去看板左上偏移得到 SVG 坐标；`ResizeObserver` 监听看板尺寸变化时重算，窄屏换行也不会断线。
+
+下方详情区直接复用 `<NoteCard>` 或 `<ChunkCard>`（`mode="show"` 展开），图谱里看到的代码同样有 highlight.js 颜色和实例链接，不再是单色纯文本块。
+
+<< 图谱场景 >>= @
+	function buildGraph(data) {
+	  const nodes = []
+	  const nodeMap = new Map()
+	  for (const c of data.chunks) {
+	    const n = { key: 'c' + c.id, kind: 'chunk', id: c.id, title: c.name, sub: '程序块', essaySlug: c.essaySlug }
+	    nodes.push(n); nodeMap.set(n.key, n)
+	  }
+	  for (const nt of data.notes) {
+	    const n = { key: 'n' + nt.idx, kind: 'note', id: nt.idx, title: nt.title, sub: nt.typeLabel, essaySlug: nt.essaySlug }
+	    nodes.push(n); nodeMap.set(n.key, n)
+	  }
+	  const rawEdges = []
+	  const seen = new Set()
+	  const pushEdge = e => {
+	    if (e.from === e.to || !nodeMap.has(e.from) || !nodeMap.has(e.to)) return
+	    const k = e.from + '|' + e.to + '|' + e.kind
+	    if (seen.has(k)) return
+	    seen.add(k)
+	    rawEdges.push(e)
+	  }
+	  for (const c of data.chunks) {
+	    for (const l of c.lines) if (l.kind === 'inst' && l.target >= 0)
+	      pushEdge({ from: 'c' + c.id, to: 'c' + l.target, label: '实例化', kind: 'inst', rel: '' })
+	  }
+	  for (const r of data.relations) {
+	    pushEdge({
+	      from: (r.srcNote ? 'n' : 'c') + r.src,
+	      to: (r.dstNote ? 'n' : 'c') + r.dst,
+	      label: r.label, kind: 'rel', rel: r.rel,
+	    })
+	  }
+	  for (const ct of data.cites) {
+	    if (ct.fromNote >= 0 && ct.resolved >= 0) {
+	      pushEdge({
+	        from: 'n' + ct.fromNote,
+	        to: (ct.targetKind === 'note' ? 'n' : 'c') + ct.resolved,
+	        label: ct.kind === 'soft' ? '提及' : '引用', kind: 'cite', rel: '',
+	      })
+	    }
+	  }
+	  return { nodes, nodeMap, rawEdges }
+	}
+
+	export function GraphScene({ ctx }) {
+	  const { data, nav, route } = ctx
+	  const graph = useMemo(() => buildGraph(data), [data])
+	  const [filter, setFilter] = useState('all')
+	  const [nsQ, setNsQ] = useState('')
+	  const [nsOpenMap, setNsOpenMap] = useState({})
+	  const boardRef = useRef(null)
+	  const leftRef = useRef(null)
+	  const centerRef = useRef(null)
+	  const rightRef = useRef(null)
+	  const [paths, setPaths] = useState([])
+
+	  const edges = useMemo(() => graph.rawEdges.filter(e => {
+	    if (filter === 'code') return e.kind === 'inst'
+	    if (filter === 'knowledge') return e.kind !== 'inst'
+	    if (filter === 'review') return e.kind === 'rel' && data.review.includes(e.rel)
+	    return true
+	  }), [graph, filter, data.review])
+
+	  const defaultKey = useMemo(() => {
+	    let best = graph.nodes[0]?.key || ''
+	    let bestScore = -1
+	    const score = new Map()
+	    for (const e of edges) {
+	      score.set(e.from, (score.get(e.from) || 0) + 1)
+	      score.set(e.to, (score.get(e.to) || 0) + 1)
+	    }
+	    for (const n of graph.nodes) {
+	      const s = score.get(n.key) || 0
+	      if (s > bestScore && (n.kind === 'note' || n.essaySlug)) { best = n.key; bestScore = s }
+	    }
+	    return best
+	  }, [graph, edges])
+
+	  const reqKey = route.query.get('node') || ''
+	  const selKey = graph.nodeMap.has(reqKey) ? reqKey : defaultKey
+	  const selNode = graph.nodeMap.get(selKey) || null
+
+	  const { ins, outs } = useMemo(() => {
+	    const inMap = new Map(), outMap = new Map()
+	    const add = (map, k, label, kind) => {
+	      if (!map.has(k)) map.set(k, { node: graph.nodeMap.get(k), labels: [], kinds: new Set() })
+	      const it = map.get(k)
+	      if (label && !it.labels.includes(label)) it.labels.push(label)
+	      it.kinds.add(kind)
+	    }
+	    for (const e of edges) {
+	      if (e.to === selKey && e.from !== selKey) add(inMap, e.from, e.label, e.kind)
+	      if (e.from === selKey && e.to !== selKey) add(outMap, e.to, e.label, e.kind)
+	    }
+	    const conv = map => Array.from(map.values()).filter(x => x.node).map(x => ({
+	      ...x, dashed: x.kinds.size === 1 && x.kinds.has('cite'),
+	    }))
+	    return { ins: conv(inMap), outs: conv(outMap) }
+	  }, [edges, selKey, graph])
+
+	  const layoutKey = selKey + '|' + filter + '|' + ins.map(i => i.node.key).join(',') + '|' + outs.map(i => i.node.key).join(',')
+
+	  useLayoutEffect(() => {
+	    let alive = true
+	    const compute = () => {
+	      const board = boardRef.current
+	      const center = centerRef.current
+	      if (!board || !center || !alive) return
+	      const b = board.getBoundingClientRect()
+	      const c = center.getBoundingClientRect()
+	      if (!b.width || !b.height) return
+	      const next = []
+	      const link = (colEl, isLeft) => {
+	        if (!colEl) return
+	        for (const el of colEl.querySelectorAll('.map-node')) {
+	          const r = el.getBoundingClientRect()
+	          const x1 = isLeft ? r.right - b.left : c.right - b.left
+	          const y1 = isLeft ? r.top + r.height / 2 - b.top : c.top + c.height / 2 - b.top
+	          const x2 = isLeft ? c.left - b.left : r.left - b.left
+	          const y2 = isLeft ? c.top + c.height / 2 - b.top : r.top + r.height / 2 - b.top
+	          const mx = (x1 + x2) / 2
+	          next.push({
+	            d: `M${x1.toFixed(1)} ${y1.toFixed(1)}C${mx.toFixed(1)} ${y1.toFixed(1)},${mx.toFixed(1)} ${y2.toFixed(1)},${x2.toFixed(1)} ${y2.toFixed(1)}`,
+	            dashed: el.dataset.dashed === '1',
+	          })
+	        }
+	      }
+	      link(leftRef.current, true)
+	      link(rightRef.current, false)
+	      setPaths(next)
+	    }
+	    compute()
+	    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(compute) : null
+	    if (ro && boardRef.current) ro.observe(boardRef.current)
+	    addEventListener('resize', compute)
+	    return () => { alive = false; if (ro) ro.disconnect(); removeEventListener('resize', compute) }
+	  }, [layoutKey])
+
+	  if (!selNode) return <main className="page-wrap"><h1>这里还没有节点</h1></main>
+
+	  const detailId = selNode.kind === 'note' ? 'n-' + selNode.id : 'c-' + selNode.id
+	  const detailHref = selNode.essaySlug ? nav.read(selNode.essaySlug, detailId) : nav.read()
+	  const cites = selNode.kind === 'note' ? (ctx.model.citesNote.get(selNode.id) || []) : (ctx.model.citesChunk.get(selNode.id) || [])
+	  const proseCites = cites.filter(ct => ct.fromNote < 0)
+  return (
+    <div className="graph-layout">
+      <aside className="graph-side" aria-label="命名空间导航">
+        <div className="src-filter">
+          <div className="ns-filter-row">
+            <input type="search" placeholder="筛选命名空间或块" aria-label="筛选命名空间或块" value={nsQ} onChange={e => setNsQ(e.target.value)}/>
+            <button type="button" className="icon-btn" aria-label="全部展开" title="全部展开" onClick={() => setNsOpenMap(nsOpenState(data, true))}><Icon name="chevronsDown" size={16}/></button>
+            <button type="button" className="icon-btn" aria-label="全部收起" title="全部收起" onClick={() => setNsOpenMap(nsOpenState(data, false))}><Icon name="chevronsUp" size={16}/></button>
+          </div>
+        </div>
+        <NsTreePanel ctx={ctx} selectedKey={selKey} q={nsQ} openMap={nsOpenMap} setOpenMap={setNsOpenMap}/>
+      </aside>
+      <main className="graph-main">
+        <div className="graph-top">
+          <div><h1>结构</h1><p className="lead">代码依赖、知识关系与正文提及在同一张结构图里；左栏命名空间树用来挑节点。</p></div>
+	          <label className="graph-filter-label">关系筛选
+	            <select className="graph-filter" aria-label="图谱筛选" value={filter} onChange={e => setFilter(e.target.value)}>
+	              <option value="all">全部关系</option>
+	              <option value="knowledge">只看知识与引用</option>
+	              <option value="code">只看代码依赖</option>
+	              {data.review.length > 0 && <option value="review">复核关系（{data.review.join('、')}）</option>}
+	            </select>
+	          </label>
+	        </div>
+
+	        <div className="map-col-labels" aria-hidden="true"><span>来自 · {ins.length}</span><span>当前定义</span><span>指向 · {outs.length}</span></div>
+	        <div className="map-board" ref={boardRef}>
+	          <svg className="map-svg" aria-hidden="true">
+	            {paths.map((p, i) => <path key={i} d={p.d} className={'map-edge' + (p.dashed ? ' dashed' : '')} strokeDasharray={p.dashed ? '4 4' : undefined}/>)}
+	          </svg>
+	          <div className="map-col inputs" ref={leftRef}>
+	            {ins.length === 0 && <span className="map-empty">无直接来源</span>}
+	            {ins.map(it => (
+	              <a key={it.node.key} className="map-node" data-node-key={it.node.key} data-dashed={it.dashed ? '1' : '0'} href={nav.graph(it.node.key)}>
+	                <small>{it.labels.join(' · ')}</small><span>{it.node.title}</span>
+	              </a>
+	            ))}
+	          </div>
+	          <div className="map-col focus">
+	            <div className="map-node map-center" ref={centerRef} data-node-key={selKey}>
+	              <small>{selNode.sub}</small><span>{selNode.title}</span>
+	            </div>
+	          </div>
+	          <div className="map-col outputs" ref={rightRef}>
+	            {outs.length === 0 && <span className="map-empty">无直接指向</span>}
+	            {outs.map(it => (
+	              <a key={it.node.key} className="map-node" data-node-key={it.node.key} data-dashed={it.dashed ? '1' : '0'} href={nav.graph(it.node.key)}>
+	                <small>{it.labels.join(' · ')}</small><span>{it.node.title}</span>
+	              </a>
+	            ))}
+	          </div>
+	        </div>
+
+        <div className="graph-links">
+          <a className="primary-link" href={detailHref}>阅读原文位置 →</a>
+        </div>
+
+	        <div className="graph-detail">
+	          {selNode.kind === 'note'
+	            ? <NoteCard ctx={ctx} n={data.notes[selNode.id]} mode="show"/>
+	            : <ChunkCard ctx={ctx} c={data.chunks[selNode.id]} mode="show"/>}
+	        </div>
+
+	        {proseCites.length > 0 && (
+	          <section className="graph-cites">
+	            <h2>正文提及 · {proseCites.length} 处</h2>
+	            <ul>
+	              {proseCites.slice(0, 15).map(ct => (
+	                <li key={ct.id}><a href={ct.essaySlug ? nav.read(ct.essaySlug, 'ref-' + ct.id) : nav.read()}>{ct.file} 第 {ct.line} 行</a> <small>{ct.alias || ct.target}</small></li>
+	              ))}
+	            </ul>
+	          </section>
+	        )}
+	      </main>
+	    </div>
+	  )
+	}
+~@
+
+`layoutKey` 里把左/右栏所有节点 key 串进去，邻居集合一变就重新测量位置；而 SVG 本身 `position: absolute` 悬浮在看板上，不参与布局高度计算，所以 `setPaths` 更新 SVG 路径不会触发 `ResizeObserver` 死循环。
+
+图例约定与 Linear Atlas 类似但更简：虚线表示正文提及（弱引用，知识之间"提到过"），实线表示代码实例化或作者显式声明的关系。图例文字直接写进筛选下拉里（「只看代码依赖」「只看知识与引用」），比再摆一排小色点更省视觉噪音。
+
+## 二、搜索弹窗
+
+按 `Ctrl K`（或 `⌘K`）打开原生 `<dialog>`。为什么用原生 `<dialog>` 而不是自绘全屏遮罩 div？它自带焦点圈闭（Tab 不会跑到背后页面去）、自带 Esc 关闭事件与背景点击拦截语义，浏览器已经把这些做好，写 React 包装比重新实现一遍更短也更稳。
+
+搜索条目在打开过的会话里按 `data` 引用缓存（`useMemo` 依赖 `ctx.data`）：篇、块、知识卡、文件即时建，散文段按围栏外空行切段并记录段首源行号（用来拼 `p-<源行号>` 锚点）。`file://` 下这些条目全部已在内存 JSON 里，不发任何网络请求。
+
+打分规则简单可解释：标题完全相等（0 分）优先于标题前缀（1 分）、标题包含（2 分），正文包含（3 分）排最后；分数相同时短标题排前。`↑` `↓` 改选中项并滚进可视区，`Enter` 打开选中项，点击任意条目直接跳转并关闭弹窗。
+
+<< 搜索弹窗 >>= @
+	export function SearchModal({ ctx }) {
+	  const { data, nav, searchOpen, setSearchOpen } = ctx
+	  const dlgRef = useRef(null)
+	  const inputRef = useRef(null)
+	  const listRef = useRef(null)
+	  const [q, setQ] = useState('')
+	  const [picked, setPicked] = useState(0)
+
+	  const entries = useMemo(() => {
+	    const out = []
+	    const add = (type, title, text, sub, href) => out.push({
+	      type, title, text, sub, href, tl: title.toLowerCase(), xl: text.toLowerCase(),
+	    })
+	    for (const e of data.essays) add('篇', e.title, e.path, e.path, nav.read(e.slug))
+	    for (const c of data.chunks) if (c.essaySlug) add('块', c.name, c.text, `${c.file}:${c.line}`, nav.read(c.essaySlug, 'c-' + c.id))
+	    for (const n of data.notes) if (n.essaySlug) {
+	      const extra = n.fields.map(f => f.value).join(' ')
+	      add('知识', n.title, n.text + ' ' + extra, `${n.file}:${n.line} · ${n.typeLabel}`, nav.read(n.essaySlug, 'n-' + n.idx))
+	    }
+	    for (const f of data.files) add('文件', f.name, '', 'tangle', nav.source(f.name))
+	    for (const page of data.pages) {
+	      for (const p of page.pieces) {
+	        if (p.kind !== 'prose') continue
+	        let inFence = false, buf = [], startIdx = 0
+	        const flush = () => {
+	          const t = buf.join('\n').replace(/\s+/g, ' ').trim()
+	          if (t) add('段', t.slice(0, 36), t, page.title, nav.read(page.slug, 'p-' + (p.first + startIdx)))
+	          buf = []
+	        }
+	        p.lines.forEach((line, i) => {
+	          const t = line.trim()
+	          if (t.startsWith('```')) {
+	            if (!inFence && buf.length) flush()
+	            inFence = !inFence
+	            return
+	          }
+	          if (inFence) return
+	          if (t === '') { flush(); return }
+	          if (!buf.length) startIdx = i
+	          buf.push(line)
+	        })
+	        if (buf.length) flush()
+	      }
+	    }
+	    return out
+	  }, [data, nav])
+
+	  const ql = q.trim().toLowerCase()
+	  const results = useMemo(() => {
+	    const hits = []
+	    for (const e of entries) {
+	      if (!ql) {
+	        if (e.type === '段') continue
+	        hits.push({ e, score: 10, hint: e.sub })
+	        continue
+	      }
+	      const posT = e.tl.indexOf(ql)
+	      const posX = posT < 0 ? e.xl.indexOf(ql) : -1
+	      if (posT < 0 && posX < 0) continue
+	      let score = posX >= 0 ? 3 : (posT === 0 ? (e.tl === ql ? 0 : 1) : 2)
+	      const hint = posX >= 0 ? e.text.slice(Math.max(0, posX - 25), posX + ql.length + 42) : (e.sub || e.text.slice(0, 70))
+	      hits.push({ e, score, hint: hint.replace(/\s+/g, ' ') })
+	    }
+	    hits.sort((a, b) => a.score - b.score || a.e.title.length - b.e.title.length)
+	    return hits.slice(0, 60)
+	  }, [entries, ql])
+
+	  useEffect(() => {
+	    setPicked(0)
+	  }, [ql])
+
+	  useEffect(() => {
+	    const d = dlgRef.current
+	    if (!d) return
+	    if (searchOpen && !d.open) {
+	      d.showModal()
+	      setTimeout(() => { if (inputRef.current) inputRef.current.focus() }, 0)
+	    } else if (!searchOpen && d.open) {
+	      d.close()
+	    }
+	  }, [searchOpen])
+
+	  useEffect(() => {
+	    if (!searchOpen || !listRef.current) return
+	    const row = listRef.current.querySelector('.picked')
+	    if (row) row.scrollIntoView({ block: 'nearest' })
+	  }, [picked, searchOpen])
+
+	  const openRow = href => {
+	    setSearchOpen(false)
+	    if (href === location.hash) window.dispatchEvent(new Event('hashchange'))
+	    else location.hash = href
+	  }
+
+	  return (
+	    <dialog ref={dlgRef} className="search-modal" aria-label="全书检索"
+	            onClose={() => { if (ctx.searchOpen) ctx.setSearchOpen(false) }}
+	            onCancel={e => { e.preventDefault(); ctx.setSearchOpen(false) }}
+	            onClick={e => { if (e.target === dlgRef.current) ctx.setSearchOpen(false) }}>
+	      <form className="search-form" onSubmit={e => { e.preventDefault(); if (results[picked]) openRow(results[picked].e.href) }}>
+	        <Icon name="search" size={18}/>
+	        <input ref={inputRef} type="search" value={q} placeholder="搜索篇名、散文、块名、代码或文件…" aria-label="搜索关键词"
+	               autoComplete="off"
+	               onChange={e => setQ(e.target.value)}
+	               onKeyDown={e => {
+	                 if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+	                   e.preventDefault()
+	                   if (!results.length) return
+	                   setPicked(p => (p + (e.key === 'ArrowDown' ? 1 : -1) + results.length) % results.length)
+	                 }
+	               }}/>
+	        <button type="button" className="esc-btn icon-btn" aria-label="关闭搜索" title="关闭（Esc）" onClick={() => setSearchOpen(false)}><Icon name="x" size={16}/></button>
+	      </form>
+	      <div className="search-results" ref={listRef}>
+	        <div className="search-hint">{ql ? `${results.length} 条结果 · ↑↓ 选择，Enter 打开` : '浏览全书 · 输入关键词筛选'}</div>
+	        {results.map((r, i) => (
+	          <a key={r.e.type + ':' + r.e.href + ':' + i} href={r.e.href} className={'search-row' + (i === picked ? ' picked' : '')}
+	             onMouseEnter={() => setPicked(i)} onClick={e => { e.preventDefault(); openRow(r.e.href) }}>
+	            <small>{r.e.type}</small><strong>{r.e.title}</strong><span>{r.hint}</span>
+	          </a>
+	        ))}
+	      </div>
+	    </dialog>
+	  )
+	}
+~@
+
+`onCancel` 里 `preventDefault` 再调 `setSearchOpen(false)`，是为了让「关闭弹窗」这件事只有 React state 一个真相：按 Esc 时不让浏览器先悄悄关掉 `<dialog>`，否则 `open` prop 还是 `true`，下次点搜索按钮就再也打不开。`onClose` 里那句 `if (ctx.searchOpen)` 同样只在外部变化导致原生关闭时同步状态，两条路都收口到 `setSearchOpen(false)`。
+
+注意弹窗里搜索结果的 `onClick` 用了 `e.preventDefault()` 后调 `openRow(r.e.href)`：这样如果新目标 hash 与当前完全相同（搜索当前正读的这一篇），`openRow` 会手动派发一次 `hashchange` 保证界面响应，不会点了像没反应。

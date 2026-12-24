@@ -1,6 +1,6 @@
 # 书目录
 
-一页 HTML 能看了，但它还不知道自己在书里排第几：没有前后章，没有左栏，读者只能一页一页翻文件。
+阅读器要知道自己在书里排第几：左边是部的目录树，底部是前后篇，阅读页左栏有一棵可折叠的全书目录树。
 
 要知道位置，就得有顺序。v2 把顺序放在一份 tangle 出来的 `book.yaml` 里：源里写一遍目录，`tangle` 抽一遍，`weave` 再读一遍。三处各存一份，改一处忘一处；而且 `weave` 之前先得跑一次 `tangle`，只为拿一份数据。
 
@@ -13,15 +13,15 @@ v3 把顺序放回源里：`book`、`part`、`essay` 都是语法。这带来一
 涉及两棵树，用途不同：
 
 - 定义树（`BookDef` / `PartDef` / `Kid`）按名字索引，`kids` 记书写顺序，回答的是源怎么写；
-- 渲染树（`Book` / `Part`）按层级嵌好，回答的是页怎么排。
+- 渲染树（`Book` / `Part`）按层级嵌好，回答的是目录与篇序怎么排。
 
-这一层不能省。渲染直接查定义树的话，每页都要问一次我在哪、前后是谁、左栏怎么缩进；而定义树是 map 加名字引用，每问一次都得记住一串 part 名。展开一次之后，这些问题都变成走一遍树。
+这一层不能省。直接查定义树的话，每次展开目录都要问一次我在哪、前后是谁、左边怎么缩进；而定义树是 map 加名字引用，每问一次都得记住一串 part 名。展开一次之后，这些问题都变成走一遍树。
 
 展开的规则只有一条，和 `merge` 里那次先序展开完全相同：容器体按出现顺序走，part 展开时先展开它的孩子，散篇插在它出现的位置。两处规则相同不是巧合：它们是同一句话的两个消费者，`order` 是共同结果。
 
 ## 二、定义树到渲染树
 
-`build_book` 是唯一入口。它不重新推导顺序，直接把 `doc.order` 抄过来：顺序只有一份，页序、装配序、上下章都从它来。
+`fill_part` 是递归的内部助手；`build_book` 是唯一公开入口，排在 `匿名收尾` 之后。它不重新推导顺序，直接把 `doc.order` 抄过来：顺序只有一份，篇序、装配序、上下篇都从它来。
 
 << 目录 >>= @
 	// 定义期的一部 → 渲染期的一部。kids 按书写顺序递归。
@@ -30,7 +30,7 @@ v3 把顺序放回源里：`book`、`part`、`essay` 都是语法。这带来一
 		Part out;
 		auto it = doc.parts.find(key);
 		if (it == doc.parts.end() || !open.insert(key).second) {
-			out.title = key;   // 引用不到：名字照写，页面塌不了。报错是 merge 的事。
+			out.title = key;   // 引用不到：名字照写，目录塌不了。报错是 merge 的事。
 			return out;
 		}
 		const PartDef& p = it->second;
@@ -47,9 +47,9 @@ v3 把顺序放回源里：`book`、`part`、`essay` 都是语法。这带来一
 		open.erase(key);
 		return out;
 	}
+~@
 
-	}  // namespace
-
+<< 目录展开 >>= @
 	// 定义树 → 渲染树。顺序直接复用 doc.order：先序展开只做一次。
 	Book build_book(const Document& doc) {
 		colliding_names.clear();
@@ -69,7 +69,7 @@ v3 把顺序放回源里：`book`、`part`、`essay` 都是语法。这带来一
 				continue;
 			}
 			// 散篇：book 下直接收的一篇。它没有部名，单独成一层——
-			// 左栏里就是一串链接，不带分段标题。
+			// 目录里就是一串条目，不带分段标题。
 			Part loose;
 			loose.files.push_back(k.key);
 			b.parts.push_back(loose);
@@ -78,25 +78,24 @@ v3 把顺序放回源里：`book`、`part`、`essay` 都是语法。这带来一
 	}
 ~@
 
-`fill_part` 放进匿名命名空间，`build_book` 留在外面：前者是实现细节，后者在 `nw.hpp` 里有声明。这里先关一次匿名命名空间、再开一次，是因为这一块的讲述位置排在篇的身份之前，而 `slug` 与 `page_title` 还得留在匿名命名空间里；关早了它们就成了外部链接。
+`fill_part` 留在匿名命名空间，`build_book` 放在匿名空间关上之后：前者是实现细节，后者在 `nw.hpp` 里有声明。顺序上 `fill_part` 与 `colliding_names` 都已在匿名段定义过，公开段直接调用，不需要前置声明。
 
-## 三、篇的身份：标题与文件名
+## 三、篇的身份：标题与标识
 
-一页需要两样身份：人看的标题与机器用的文件名。
+一篇需要两样身份：人看的标题与机器用的标识。
 
 标题不用另写。每篇的第一行就是 `# 数据模型` 这样的标题，作者已经写过一次；再在书里写一遍，等于给同一件事存两份。`book` 与 `part` 上的 `name` 行与此不冲突：它给的是部的名字，不是篇的。
 
 << 篇的身份 >>= @
 	set<string> colliding_names;
-	// 篇路径 → 文件名：取基名、去掉 .nw。同名情况已在 build_book 里统计。
+	// 篇路径 → 稳定标识：取基名、去掉 .nw。同名情况已在 build_book 里统计。
+	// 标识用在阅读器的 hash 路由里，不再当磁盘文件名。
 	string slug(const string& src) {
 		size_t slash = src.find_last_of("/\\");
 		string base = slash == string::npos ? src : src.substr(slash + 1);
 		size_t dot = base.rfind('.');
 		if (dot != string::npos) base = base.substr(0, dot);
-		// 普通文件沿用原链接。保留页、重名篇和特殊字符使用稳定路径编码。
-		if (base.empty() || base == "tree" || base == "index" || base == "source" ||
-		    base == "graph" || base.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != string::npos ||
+		if (base.empty() || base.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != string::npos ||
 		    colliding_names.count(base)) {
 			string id = "p.";
 			for (unsigned char c : src) {
@@ -109,9 +108,9 @@ v3 把顺序放回源里：`book`、`part`、`essay` 都是语法。这带来一
 		return base;
 	}
 
-	// 一页的标题 = 它第一行 `# `。作者已经写过一次，不该在书里再声明一遍。
+	// 一篇的标题 = 它第一行 `# `。作者已经写过一次，不该在书里再声明一遍。
 	string page_title(const string& src) {
-		static map<string, string> cache;   // 一本几十页，左栏每页都要问一次，问一次就够了
+		static map<string, string> cache;
 		auto hit = cache.find(src);
 		if (hit != cache.end()) return hit->second;
 		string title;
@@ -127,17 +126,4 @@ v3 把顺序放回源里：`book`、`part`、`essay` 都是语法。这带来一
 	}
 ~@
 
-`book/Chapter 3/1-types.nw` 落成 `1-types.html`，短、可读、可以手敲。代价是不同目录下的同名篇会撞车，譬如 `Chapter 2/2-types.nw` 与 `Chapter 3/2-types.nw`。最初遇到这种情形就报错，作者只好回去改名。现在保留普通短名，只在重名、占用站点保留名或含特殊字符时，把整条源路径的字节编码成十六进制。两个同名篇都用长名，调换次序也不会把旧链接交给另一篇。
-
-## 四、这一篇到哪为止
-
-书能建出来了，身份也有了。还差最后一篇：谁来把这两样接上，做出左栏、前后章、目录页，并写盘。
-
-这一篇写完时，验收仍是编译，豁免照旧。
-
-```
-python3 bootstrap.py tangle -o /tmp/w5 book/skeleton.nw "book/Chapter 3"/*.nw book/Chapter\ 4/1-cli.nw book/Chapter\ 5/*.nw
-g++ -std=c++17 -Wall -Wextra -Wno-unused-function -I/tmp/w5 -c /tmp/w5/weave.cpp
-```
-
-`build_book` 现在就能单独跑：把 `nw parse --ast` 印出来的 book 先序与页面顺序对一遍，两者应当一字不差。顺序是数据的入口，这一处错了，后面每一页的"下一篇"都会错。
+`book/Chapter 3/1-types.nw` 的标识是 `1-types`，短、可读、可以手敲进 hash。代价是不同目录下的同名篇会撞车，譬如 `Chapter 2/2-types.nw` 与 `Chapter 3/2-types.nw`。现在保留普通短名，只在重名或含特殊字符时把整条源路径的字节编码成十六进制。两个同名篇都用长名，调换次序也不会把旧地址交给另一篇。

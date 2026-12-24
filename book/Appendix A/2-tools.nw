@@ -1,53 +1,52 @@
-# 外部工具
+# 外部工具与依赖边界
 
-这本书只用两个第三方库：`libcmark-gfm` 管散文，`libsource-highlight` 管代码的颜色。两个都不大，都只出现在 `weave.cpp` 的头里。
+`nw` 二进制本身只用 C++ 标准库和操作系统自带的套接字接口：编译它只需要 g++（或 clang++）与 Python 3。早先 `weave` 靠 `libcmark-gfm` 渲染 Markdown、靠 `libsource-highlight` 给代码着色，两条链都要用 `pkg-config` 拼链接参数，新机器上少装一个开发包就编不出来。
 
-这一篇讲三件事：它们各自是硬依赖还是软依赖，`pkg-config` 那一行在做什么，以及为什么 v2 里的 `enhance` 被删掉了。
+阅读器改成前端全渲染之后，这两样库都退出了 C++ 链接清单。Markdown 交给浏览器里的 markdown-it，代码颜色交给 highlight.js，公式交给 KaTeX，DOT 交给 Graphviz WASM。这一篇交代新边界上的三件事：构建期与运行期各需要什么，第三方包怎么离线校验，以及许可怎么摆。
 
-## 一、两种依赖，两种失败
+## 一、两种构建，不要混为一谈
 
-依赖这个词把两种完全不同的东西混成了一件。分开看：
+要分清的是**编出 `nw`** 与**打出阅读器前端 bundle** 这两步，它们都属于 `make` 这条链，但吃的是不同的东西：
 
-| 缺什么 | 什么时候发现 | 结果 |
+| 步骤 | 需要什么 | 缺了会怎样 |
 |---|---|---|
-| 库本身（`libcmark-gfm.so`） | 链接期 | 编不出 `nw`，一条 `undefined reference` |
-| `libcmark-gfm` 的 `.pc` 文件 | 配置期 | `LIBS` 变空，症状同上 |
-| `source-highlight` 开发包 | 配置期 | 跳过着色，页照出 |
-| source-highlight 的 `cpp.lang` | 运行时 | 那一块代码不着色，页照出 |
-| `htmlcss.outlang` 与 `default.style` | 运行时 | 同上 |
+| tangle（铺出 C++ 与 JSX 源） | `bootstrap.py`（第一次）或旧 `nw`，加上 Python 3 | 第一次铺不出 `tangle/`，当场报错 |
+| 准备前端依赖（`tangle/prepare-web.py`） | 仓库根的 `vendor/web/`（tarball、manifest、esbuild）与 Python 标准库 `tarfile`/`hashlib` | sha512 不符或文件缺失，`make` 立即停止 |
+| 打包前端（esbuild） | `vendor/web/esbuild`（Linux x64）或 `ESBUILD=` 指定的本机 esbuild | 编译 `$(NW)` 前停止；产物不落地 |
+| 编译 `$(NW)` | C++17 编译器与标准库 | 链接失败 |
+| `nw weave` / `nw tangle`（运行期） | **什么都不需要**，连 Node 也不用 | `nw` 自带阅读器样式、脚本与全部数据 |
 
-前两行是硬依赖：没有它就没有这个工具，报错在构建期，看得见。后三行是软依赖：没有它书照样能读，只是代码是单色的。
+这张表的关键在最后一行：esbuild 和 React、markdown-it、KaTeX 都是**制作阅读器外壳时**用掉的工具；外壳与载荷被打进 `nw` 二进制之后，别人拿走 `nw` 去排版他自己的书，手里不必有 Node、npm 或任何前端库。
 
-这条界线是库自己划的：`highlight` 在读语言定义时抛异常，而 `weave.cpp` 里的 `catch (...)` 把它翻译成退回纯文本。降级不是额外做的功能，是没有把异常往上扔的结果。
+`make deps` 现在只服务附录 C 的编辑器插件：插件的语法着色依赖装在 `tangle/editor/node_modules/` 里，跟阅读器前端无关，也不再顺带下载 `vendor/katex`。
 
-反过来，散文那一路没有降级：缺了 cmark，一页里就只剩代码块。少一半内容不算降级后仍可用，那是坏。所以它在该降级的地方降级，在该硬的地方硬。
+## 二、为什么把 tarball 和 esbuild 放进仓库
 
-## 二、pkg-config 那一行
+常见的做法是把 `package.json` 放在仓库里，构建时跑 `npm install`，再用 `npx esbuild`。那样省事，但在自举和离线验收上有三个麻烦：
 
-```make
-LIBS := $(shell pkg-config --libs $(PKGS))
-```
+1. 破点测试和 `crosscheck` 经常在没有 `node_modules` 的临时目录里从零跑，联网 `npm install` 既慢又受网络波动影响；
+2. `npm install` 每次按锁文件解出的树若差一个小版本，打出来的 bundle 字节就可能不同；
+3. `tangle/` 整个目录被 `.gitignore` 忽略，vendor 放进 `tangle/vendor/` 会随 `make clean` 一起消失。
 
-它要解决的是一个枯燥但没有替代的问题：库的链接参数不是一个名字，而是一串，`-lcmark-gfm -lcmark-gfm-extensions`，外加可能的 `-L` 与 `-I`。手写这串字符串，等于把库的安装布局写死在自己的仓库里；换个发行版、换个前缀，它就对不上。
+所以把固定版本的 tarball 存在仓库根的 `vendor/web/packs/`，用 `manifest.json` 记下精确版本、文件名与 sha512。`prepare-web.py` 每次先验哈希再解包：哈希不对就报错，绝不降级成"先试试能不能用"。`.tgz` 是上游原封不动的发布件，连包内自带的 LICENSE 也一并保留；解包目标在 `tangle/build/web/node_modules/`，属于构建中间目录，不参与 `crosscheck` 比对。
 
-`PKGS` 里始终有 `libcmark-gfm`。构建前先用 `pkg-config --exists source-highlight` 问一次，找得到才把它加入清单并定义 `NW_COLOR`。这样缺少着色库的读者也能从零编出这本书。
+`vendor/web/` 根上还放着几样不进 npm 解析链的小件：
 
-## 三、没有 enhance
+- `fonts/`：西文字体 latin `woff2` 子集（Inter、Newsreader、IBM Plex Mono）加上四份内嵌中文字体子集（Noto Serif CJK SC / Noto Sans CJK SC 的 Regular 与 Bold，同源即思源宋体与思源黑体），以及各自的 OFL 许可文本。中文子集收录 GB2312 一级常用字 3755 个、全角标点与常用符号，再并入本书全部字稿与界面文案出现过的字符（共约 6300 字），四份合计约 2.7 MB。这样 Windows 上不装任何中文字体也不会掉回发虚的点阵宋体；子集外的极生僻字再由系统 `"Noto Serif CJK SC"`、`"Songti SC"` 等接力。
+- `graphviz/graphviz.js`：`@hpcc-js/wasm` 包里的 graphviz 单模块（约 830 KB，WASM 已编码内嵌其中，运行时不请求外部 `.wasm` 文件）。整包 `@hpcc-js/wasm` 解压有四十多 MB，只拿这一个模块就把其余引擎甩掉了。阅读器只在正文真遇到 `dot` / `graphviz` 围栏时才惰性初始化它一次。
 
-v2 有一个 `enhance.cpp`：weave 出完 HTML 之后，再扫一遍所有页，把 `$…$` 换成 KaTeX、把 ` ```dot ` 换成 Graphviz 画出来的 SVG。
+## 三、前端渲染失败时的降级
 
-它被删掉了，三个理由，从轻到重：
+工具搬到了浏览器里，降级的原则没有变：**渲染器出问题，读者至多失去一点修饰，不能失去内容。**
 
-一、它让产物不是终态。`weave/1-types.html` 在 `nw enhance` 之前是半成品：公式是 `$x$`，图是一段点语言。一份要再跑一条命令才完整的文档，不能作为双击就能看的承诺。
-
-二、它的成败取决于这台机器装了什么。KaTeX 与 Graphviz 都不是构建这本书的前提。装了，页面上多几个公式；没装，同一份源渲出来的页和别人不一样，而这本书的主张是同一份源、同一个结果。
-
-三、它的位置本来就错了。事后扫 HTML 是在字符串上做结构判断：一段讲 KaTeX 语法的散文里出现 `$…$`，它会被当成公式渲染。正确的位置在渲染内部，那里还知道这一段是散文、那是代码块，也只有那里能判断该不该渲染。
-
-第一版删掉这个命令时，书里确实少了公式和图。后来在渲染时给公式和 DOT 围栏各留了一种标记，一页排完，在写盘前只替换这些标记。第五章的《增强：公式与图》交代了怎样把这一步接回来。
+- 代码语言不认识（highlight.js 没注册该语言）时退回转义后的纯文本；
+- 公式语法错误时 `katex.renderToString` 设 `throwOnError: false`，退回显示原始 TeX 文本，绝不留一个空白洞；
+- DOT 布局失败时退回显示 DOT 源码块，并附一句简短提示；
+- 阅读器数据 JSON 若损坏或脚本未执行，`index.html` 是白屏——这是"阅读 App"明说的前提：我们不再承诺关 JS 可读，而把它换成了现代前端栈的阅读体验与交互密度。承诺变了，就得明说，不能一边依赖脚本一边在文档里写无 JS 可读。
 
 ## 四、许可
 
-`libcmark-gfm` 是 BSD-2-Clause，`libsource-highlight` 是 GPL-3-or-later。项目取 GPL-3.0-or-later：or-later 允许按第 3 版分发，与后者相容，不必为绕开许可去换一个着色器。
-
-这一条不用写进 README 的显眼处，但总得有人写过一次；否则接手的人会以为选许可是一件可以拖到发布前再想的事。
+- `nw` 二进制现在只链接 C++ 标准库与 libc，不再静态或动态链接 GPL-3 的 `source-highlight`。
+- React 与 ReactDOM 是 MIT，`markdown-it` 是 MIT，`esbuild` 是 MIT，`highlight.js` 是 BSD-3-Clause，`KaTeX` 是 MIT，它们各自 tarball 里都有 LICENSE 副本。
+- Inter、Newsreader、IBM Plex Mono 与 Noto CJK（思源宋体/黑体）字体都是 SIL Open Font License 1.1，允许内嵌分发与修改子集（修改后不以保留字为名宣称原版）并要求保留许可声明（已放在 `vendor/web/fonts/`，Noto CJK 见 `noto-cjk-LICENSE.txt`）。
+- `@hpcc-js/wasm` 的 graphviz 模块上游许可见 `vendor/web/graphviz/LICENSE.txt`。项目本体沿用 GPL-3.0-or-later；这些宽许可（MIT/BSD/OFL）与它相容，但保留各自的 LICENSE 文件仍是分内之事。

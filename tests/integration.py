@@ -40,10 +40,22 @@ class Project(unittest.TestCase):
         self.cmd("cc", "-std=c11", "-Wall", "-Wextra", "-Werror", source, "-o", "demo")
         return self.cmd("./demo")
 
+    def payload(self, outdir="site"):
+        html = self.read(f"{outdir}/index.html")
+        self.assertIn("<style>", html)
+        self.assertIn('id="root"', html)
+        m = re.search(r'<script id="nw-data" type="application/json">(.*?)</script>', html, re.S)
+        self.assertIsNotNone(m, "缺少内嵌 #nw-data 载荷")
+        data = json.loads(m.group(1))
+        # JSON 中的 < 被编码成 \u003c：HTML 源码里不能出现来自数据的可执行标签。
+        self.assertNotIn("<script>alert", html)
+        return data
+
     def test_init(self):
         self.cmd(NW, "init")
         self.assertIn("hello, neoweb", self.cmd("make", f"NW={NW}", "check", "all", "web"))
-        self.assertIn("hello.c", self.read("weave/library.js"))
+        d = self.payload("weave")
+        self.assertTrue(any("hello.c" in f["name"] for f in d["files"]))
         self.put("book/main.nw", "keep this")
         self.cmd(NW, "init", fail=True)
         self.assertEqual(self.read("book/main.nw"), "keep this")
@@ -63,7 +75,12 @@ class Project(unittest.TestCase):
         self.cmd(NW, "tangle", "--debug", "-o", "debug", *files)
         self.assertIn('#line 8 "words.nw"', self.read("debug/visit.c"))
         self.cmd(NW, "weave", "-o", "site", *files)
-        self.assertIn('href="words.html#c-2"', self.read("site/story.html"))
+        d = self.payload("site")
+        words_chunk_ids = {c["id"] for c in d["chunks"] if c["file"] == "words.nw"}
+        self.assertTrue(words_chunk_ids)
+        linked = [ln for c in d["chunks"] for ln in c["lines"]
+                  if ln["kind"] == "inst" and ln.get("target") in words_chunk_ids]
+        self.assertTrue(linked, "story 中的实例行应指向 words 中的目标块")
 
     def test_spans(self):
         self.put("a.nw", """# A
@@ -99,11 +116,17 @@ file<c> main += @
             self.cmd(*tool, "tangle", "-o", "out", *files)
             self.assertEqual(self.read("out/main.c"), "int a;\n\nint b;\n\nint c;\n")
         self.cmd(NW, "weave", "-o", "site", *files)
-        a, b = [self.read(f"site/{p}.html") for p in "ab"]
-        self.assertIn("<p>这一行是正文。</p>", a)
-        self.assertIn('href="#c-1"', a.split("</figure>")[0])
-        self.assertIn('href="#c-2"', b.split("</figure>")[0])
-        self.assertNotIn("int a;", b)
+        d = self.payload("site")
+        pa = next(pg for pg in d["pages"] if pg["path"] == "a.nw")["pieces"]
+        pb = next(pg for pg in d["pages"] if pg["path"] == "b.nw")["pieces"]
+        self.assertTrue(any(x["kind"] == "prose" and "这一行是正文。" in "\n".join(x["lines"]) for x in pa))
+        wa = next(x for x in pa if x["kind"] == "wire" and x["insts"])
+        wb = next(x for x in pb if x["kind"] == "wire" and x["insts"])
+        name_of = lambda idx: d["chunks"][idx]["name"]
+        self.assertEqual(name_of(wa["insts"][0]["target"]), "甲")
+        self.assertEqual([name_of(i["target"]) for i in wb["insts"][:2]], ["乙", "丙"])
+        b_chunks = [d["chunks"][x["id"]]["name"] for x in pb if x["kind"] == "chunk"]
+        self.assertNotIn("甲", b_chunks)
 
     def test_order(self):
         paths = ["index.nw", "one/same.nw", "two/same.nw", "章 节.nw"]
@@ -125,12 +148,15 @@ dir top @
 """)
         for path, title in zip(paths[1:], ["Second", "Third", "Last"]):
             self.put(path, "# " + title)
-        for mode in [[], ["-m"]]:
-            self.cmd(NW, "weave", "-o", "site", *mode, *reversed(paths))
-            page = self.read("site/index." + ("md" if mode else "html"))
-            offsets = [page.index(t) for t in ["First", "Second", "Third", "Last"]]
-            self.assertEqual(offsets, sorted(offsets))
-        self.assertEqual(len(list((self.root / "site").glob("*.html"))), 8)
+        self.cmd(NW, "weave", "-o", "site", *reversed(paths))
+        d = self.payload("site")
+        self.assertEqual([e["title"] for e in d["essays"]], ["First", "Second", "Third", "Last"])
+        self.assertEqual(len({e["slug"] for e in d["essays"]}), 4)
+        self.assertEqual(len(list((self.root / "site").glob("*.html"))), 1)
+        self.cmd(NW, "weave", "-m", "-o", "site", *reversed(paths))
+        page = self.read("site/index.md")
+        offsets = [page.index(t) for t in ["First", "Second", "Third", "Last"]]
+        self.assertEqual(offsets, sorted(offsets))
         for page in (self.root / "site").rglob("*.md"):
             for link in re.findall(r"\]\(<([^>]+)>\)", page.read_text()):
                 self.assertTrue((page.parent / link).exists(), link)
@@ -249,31 +275,33 @@ dir src @
         self.assertIn(f'#line {puts_line} "words.nw"', self.read("debug/visit.c"))
 
         self.cmd(NW, "weave", "-o", "site", *files)
-        story_h = self.read("site/story.html")
-        words_h = self.read("site/words.html")
-        note_id = re.search(r'<article[^>]*\bid="(n-\d+)"', words_h).group(1)
-        self.assertIn(f'href="words.html#{note_id}"', story_h)
-        chunk_ids = re.findall(r'<figure[^>]*\bid="(c-\d+)"', words_h)
-        self.assertTrue(chunk_ids)
-        self.assertNotIn(note_id, chunk_ids)
-        self.assertIn('href="words.html#c-', story_h)
-        self.assertEqual(words_h.count(body_phrase), 1)
-        self.assertEqual(story_h.count(body_phrase), 0)
-        self.assertIn('class="explained-by"', words_h)
-        back = re.search(r'href="story\.html#(ref-\d+)"', words_h)
-        self.assertIsNotNone(back)
-        self.assertIn(f'id="{back.group(1)}"', story_h)
+        d = self.payload("site")
+        note = next(n for n in d["notes"] if n["name"] == "问候")
+        chunk = next(c for c in d["chunks"] if c["name"] == "问候")
+        self.assertNotEqual("n-" + str(note["idx"]), "c-" + str(chunk["id"]))
+        story_cites = [c for c in d["cites"] if c["file"] == "story.nw" and c["targetKind"] == "note"]
+        self.assertTrue(story_cites and story_cites[0]["resolved"] == note["idx"])
+        self.assertTrue(story_cites[0]["essaySlug"])
+        story_chunk_links = [ln for c in d["chunks"] if c["file"] == "story.nw"
+                             for ln in c["lines"] if ln["kind"] == "inst" and ln.get("target") == chunk["id"]]
+        self.assertTrue(story_chunk_links)
+        self.assertEqual(sum("\n".join(n["body"]).count(body_phrase) for n in d["notes"]), 1)
+        story_prose = "\n".join("\n".join(x["lines"]) for pg in d["pages"] if pg["path"] == "story.nw"
+                                for x in pg["pieces"] if x["kind"] == "prose")
+        self.assertNotIn(body_phrase, story_prose)
+        self.assertTrue(any(r["src"] == note["idx"] and r["dst"] == chunk["id"] and r["srcNote"] and not r["dstNote"]
+                            for r in d["relations"]))
 
-        # 删掉显式关联：note 与 chunk 各自的链接和同名跳转仍在，显式关联消失。
+        # 删掉显式关联：note 与 chunk 各自的正文引用与实例跳转仍在，显式关联消失。
         self.put("words.nw", sep_words.replace("\n[[ 问候 ]] -> << 问候 >>;\n", "\n"))
         a_norel = json.loads(self.cmd(NW, "parse", "--ast", *files))
         self.assertEqual(a_norel["relations"], [])
         self.cmd(NW, "weave", "-o", "site_norel", *files)
-        story_nr = self.read("site_norel/story.html")
-        words_nr = self.read("site_norel/words.html")
-        self.assertIn(f'href="words.html#{note_id}"', story_nr)
-        self.assertIn('href="words.html#c-', story_nr)
-        self.assertNotIn('class="explained-by"', words_nr)
+        d_nr = self.payload("site_norel")
+        self.assertEqual(d_nr["relations"], [])
+        self.assertEqual([(c["target"], c["resolved"]) for c in d_nr["cites"]],
+                         [(c["target"], c["resolved"]) for c in d["cites"]])
+        self.assertEqual(sum("\n".join(n["body"]).count(body_phrase) for n in d_nr["notes"]), 1)
 
         # 连写糖：与分开写产物逐字节一致，同一行共享关层与开层坐标。
         sugar_note = ("[[ 问候 ]] @\n" + body_phrase + "\n~@ -> << 问候 >>= @\n"
@@ -487,18 +515,18 @@ view 精简阅读 @
             self.assertEqual(ast["vocabulary"][l]["label"], ll)
             self.assertEqual(len([n for n in ast["notes"] if n["type"] == t]), 3)
             self.cmd(NW, "weave", "-o", "site", "v.nw")
-            html = self.read("site/v.html")
-            self.assertIn('class="view-select"', html)
-            self.assertIn("完整原稿", html)
-            self.assertIn(f'data-note-type="{t}"', html)
-            self.assertIn(f'<span class="note-badge">{tl}</span>', html)
-            self.assertIn('<strong class="note-title">' + t + '</strong>', html)
-            self.assertIn('无名块正文甲。', html)
-            self.assertIn('无名块正文乙。', html)
-            # 词表切换不碰 C++/JS/CSS 源码就能换标签。
-            lib = self.read("site/library.js")
-            self.assertIn("notes:", lib)
-            self.assertIn("views:", lib)
+            d = self.payload("site")
+            self.assertEqual(d["vocab"][t], tl)
+            self.assertEqual(d["vocab"][l], ll)
+            self.assertEqual(d["views"], [{"name": "精简阅读", "rules": [{"key": t, "mode": "fold"}]}])
+            ns_of_t = [n for n in d["notes"] if n["type"] == t]
+            self.assertEqual(len(ns_of_t), 3)
+            self.assertTrue(all(n["typeLabel"] == tl for n in ns_of_t))
+            bodies = "".join("\n".join(n["body"]) for n in d["notes"])
+            self.assertIn("无名块正文甲。", bodies)
+            self.assertIn("无名块正文乙。", bodies)
+            self.assertIn(t, [n["title"] for n in ns_of_t])
+            # 标签来自词汇表数据，前端无需改代码即随词表换名；DOM 徽标在 browser.cjs 核对。
 
     def test_supersedes_semantics_and_knowledge_cycles(self):
         base = """book s @
@@ -529,24 +557,27 @@ dir top @
         rule_cites = [c for c in ast["cites"] if c["target"] == "最短缩进规则"]
         self.assertEqual(len(rule_cites), 1)
         self.cmd(NW, "weave", "-o", "site_rel", "s.nw")
-        h_rel = self.read("site_rel/s.html")
-        self.assertIn('<em>取代</em>', h_rel)
-        self.assertIn('rel-pill', h_rel)
+        d_rel = self.payload("site_rel")
+        self.assertIn("取代", [r["label"] for r in d_rel["relations"]])
+        self.assertEqual(d_rel["relationTypes"].get("supersedes"), "取代")
 
         self.put("s.nw", base)
         ast2 = json.loads(self.cmd(NW, "parse", "--ast", "s.nw"))
         self.assertEqual(ast2["relations"], [])
         self.cmd(NW, "weave", "-o", "site_norel", "s.nw")
-        h_norel = self.read("site_norel/s.html")
-        self.assertNotIn('rel-pill', h_norel)
-        # 删掉判断后，正文提及仍是活链接，但工具不再展示「取代」关系。
-        self.assertRegex(h_norel, r'<a [^>]*class="kref[^"]*"[^>]*>最短缩进规则</a>')
-        self.assertNotIn("取代", h_norel)
+        d_norel = self.payload("site_norel")
+        self.assertEqual(d_norel["relations"], [])
+        self.assertNotIn("取代", d_norel["relationTypes"].values())
+        # 删掉判断后，正文提及仍是可跳转的活引用（resolved 非负），但不再带「取代」关系。
+        mention = [c for c in d_norel["cites"] if c["target"] == "最短缩进规则" and c["fromNote"] == -1]
+        self.assertEqual(len(mention), 1)
+        self.assertGreaterEqual(mention[0]["resolved"], 0)
+        self.assertTrue(mention[0]["essaySlug"])
 
-        # 知识互引环不死循环、页面正文不重复；程序 chunk 查环仍然生效。
-        self.cmd(NW, "weave", "-o", "site_rel", "s.nw")
-        self.assertEqual(self.read("site_rel/s.html").count("新规则正文。"), 1)
-        self.assertEqual(self.read("site_rel/s.html").count("旧规则正文"), 1)
+        # 知识互引环不死循环、载荷里每张知识卡正文各存一份不重复；程序 chunk 查环仍然生效。
+        bodies_all = "\n".join("\n".join(n["body"]) for n in d_rel["notes"])
+        self.assertEqual(bodies_all.count("新规则正文。"), 1)
+        self.assertEqual(bodies_all.count("旧规则正文"), 1)
         self.put("loop.nw", """book l @
  essay loop.nw;
 ~@
@@ -639,10 +670,11 @@ int main(void) { printf("%d\\n", add(2, 3)); return 0; }
         self.assertEqual(self.compile_run("tout/tests/smoke.c"), "5\n")
         self.assertEqual(self.compile_run("tout/app.c"), "")
         self.cmd(NW, "weave", "-o", "tsite", "app.nw")
-        html = self.read("tsite/app.html")
-        self.assertIn("<em>验证</em>", html)
-        self.assertIn("rel-chunk", html)
-        self.assertNotIn("已验证", html)
+        d = self.payload("tsite")
+        ver_rels = [r for r in d["relations"] if r["rel"] == "verifies"]
+        self.assertTrue(ver_rels and all(r["label"] == "验证" for r in ver_rels))
+        self.assertTrue(any(r["srcNote"] and not r["dstNote"] for r in ver_rels))
+        self.assertNotIn("已验证", [r["label"] for r in d["relations"]])
 
     def test_book_ast_parity(self):
         # 文件、实例、源坐标和知识图都要一致。只比 tangle 的字节会漏掉阅读器的输入。
@@ -680,16 +712,22 @@ int main(void) { printf("%d\\n", add(2, 3)); return 0; }
         self.assertEqual(asts[0]["notes"][1]["fields"], {"status": "done"})
         self.assertEqual([c["kind"] for c in asts[0]["cites"]], ["hard", "soft"])
         self.cmd(NW, "weave", "-o", "site", *files)
-        html = self.read("site/book.html")
-        self.assertIn("status literal;", html)
-        self.assertIn('id="block-abc"', html)
-        self.assertIn('id="note-甲"', html)
-        self.assertIn('href="#n-0"', html)
-        self.assertIn("未提供记录", html)
-        cat = self.read("site/catalog.fix.html")
-        self.assertIn("等待 复核", cat)
-        self.assertIn('data-task-done="unknown"', cat)
-        self.assertNotIn("只看未完成", cat)
+        d = self.payload("site")
+        n0 = next(n for n in d["notes"] if n["name"] == "甲")
+        self.assertIn("status literal;", "\n".join(n0["body"]))
+        self.assertEqual({f["key"]: f["value"] for f in n0["fields"]},
+                         {"status": "等待 复核", "priority": "high"})
+        nb = next(n for n in d["notes"] if n["id"] == "abc")
+        self.assertEqual(nb["anchor"], "block-abc")
+        n0_cites = [c for c in d["cites"] if c["targetKind"] == "note" and c["target"] == "甲"]
+        self.assertEqual(len(n0_cites), 2)
+        self.assertTrue(all(c["resolved"] == n0["idx"] and c["fromNote"] == nb["idx"] for c in n0_cites))
+        self.assertFalse(d["hasRecords"])
+        self.assertEqual(d["records"], [])
+        self.assertTrue(any(r["key"] == "fix" and r["mode"] == "index" for v in d["views"] for r in v["rules"]))
+        # 有勾选项的索引筛选和 data-task-done 由 browser.cjs 在 DOM 中核对；
+        # 这两条知识里没有任务清单（无 [x]/[ ]），对应 unknown 语义。
+        self.assertTrue(all("[" not in l or not l.strip().startswith("- [") for l in nb["body"]))
         self.cmd(NW, "weave", "-m", "-o", "md", *files)
         self.assertIn("等待 复核", self.read("md/book.md"))
         for broken in ("field status 重复;\n", "review missing;\n",
@@ -723,16 +761,21 @@ int main(void) { printf("%d\\n", add(2, 3)); return 0; }
                  "r2\tfail\tmac\t<<A>>\t<script>alert(1)</script>\nr2\tskip\twin\t<<A>>\n")
         weave = [NW, "weave", "-o", "out", "x.nw", "--results", "run.tsv"]
         self.cmd(*weave)
-        self.assertIn("版本未核对", self.read("out/x.html"))
+        d0 = self.payload("out")
+        self.assertTrue(d0["hasRecords"])
+        self.assertTrue(d0["records"])
+        self.assertTrue(all(r["label"] == "版本未核对" and r["state"] == "unknown" for r in d0["records"]))
         self.cmd(*weave, "--revision", "r2")
-        html = self.read("out/x.html")
-        card = html.split("<article")[1].split("</article>")[0]
-        self.assertIn("已过期", card)
-        self.assertIn('data-state="fail"', card)
-        self.assertIn('data-state="skip"', card)
-        self.assertNotIn('data-state="pass"', html)
-        self.assertNotIn("prior", html)
-        self.assertIn("&lt;script&gt;", card)
+        html = self.read("out/index.html")
+        d = self.payload("out")
+        self.assertEqual(d["revision"], "r2")
+        self.assertTrue(any("已过期" in r["label"] and r["state"] == "unknown" for r in d["records"]))
+        states = {r["state"] for r in d["records"]}
+        self.assertIn("fail", states)
+        self.assertIn("skip", states)
+        self.assertNotIn("pass", states)
+        self.assertNotIn("prior", [r["detail"] for r in d["records"]])
+        self.assertIn("<script>alert(1)</script>", [r["detail"] for r in d["records"]])
         self.assertNotIn("<script>alert", html)
         for line in ("broken", "r2\tpass\tmac\t<<missing>>"):
             self.put("run.tsv", line)
@@ -975,9 +1018,14 @@ const { tokens } = require(process.argv[1]);
         self.assertEqual(self.http_get(port, "/%2e%2e/plain/hello%20page.html")[0], 404)
         self.assertEqual(self.http_get(port, "/index.html")[0], 200)
 
-        # 目录里没有 index.html 时兜底页生效；真放进 index.html 后它优先。
+        # 目录里没有 index.html 时兜底页生效；真放进 index.html 后它优先，/__version 探针也可读。
         self.put("plain/index.html", "<h1>自定义首页</h1>")
         self.eventually(lambda: "自定义首页" in self.http_get(port, "/")[2], "自定义首页生效")
+        v1 = self.wait_http(proc, port, "/__version")[2]
+        self.assertTrue(v1.strip())
+        time.sleep(0.02)
+        self.put("plain/index.html", "<h1>第二个首页版本</h1>")
+        self.eventually(lambda: self.http_get(port, "/__version")[2] != v1, "/__version 随 index.html 更新")
 
         # 端口被占时给出可执行的 fuser 提示。
         r = subprocess.run([str(NW), "serve", "-p", str(port), "plain"],
@@ -1004,32 +1052,43 @@ dir top @
         # 不给位置参数：默认收 book/ 下全部 .nw，先 weave 再起 localhost 服务。
         self.put("weave/personal/notes.md", "independent")
         proc, port, log_path = self.start_server("watch")
-        self.eventually(lambda: (self.root / "weave/a.html").exists(), "首次 weave 落盘")
-        status, headers, _ = self.wait_http(proc, port, "/a.html")
+        self.eventually(lambda: (self.root / "weave/index.html").exists(), "首次 weave 落盘")
+        status, headers, body = self.wait_http(proc, port, "/index.html")
         self.assertEqual(headers.get("cache-control"), "no-store")
-        self.assertIn("初版正文", self.http_get(port, "/a.html")[2])
+        self.assertIn("初版正文", body)
         self.assertIn("http://localhost:", log_path.read_text(encoding="utf8"))
+        v0 = self.http_get(port, "/__version")[2]
 
-        # 改源后自动重渲染，刷新拿到新页。
+        # 改源后自动重渲染，版本探针与页面内容一起更新。
         self.put("book/a.nw", a_good.replace("初版正文", "二版正文"))
-        self.eventually(lambda: "二版正文" in self.http_get(port, "/a.html")[2],
+        self.eventually(lambda: "二版正文" in self.http_get(port, "/index.html")[2],
                         "改源后自动更新到二版")
+        self.eventually(lambda: self.http_get(port, "/__version")[2] != v0, "版本探针更新")
 
         # 写坏源：报错但不退出、不清掉上一版好页面；改回正确后自动恢复。
         self.put("book/a.nw", "写坏的一行\n~@\n")
         self.eventually(lambda: "重渲染跳过" in log_path.read_text(encoding="utf8"),
                         "重渲染失败已记日志")
         self.assertIsNone(proc.poll(), "源写坏时 watch 不应退出")
-        self.assertIn("二版正文", self.http_get(port, "/a.html")[2])
+        self.assertIn("二版正文", self.http_get(port, "/index.html")[2])
         self.put("book/a.nw", a_good.replace("初版正文", "三版正文"))
-        self.eventually(lambda: "三版正文" in self.http_get(port, "/a.html")[2],
+        self.eventually(lambda: "三版正文" in self.http_get(port, "/index.html")[2],
                         "修好源后自动恢复")
 
-        # 删掉一篇：旧 HTML 不残留，端口页也随之更新。
+        # 删掉一篇：新载荷里不再有该篇与它的目录页，笔记文件不受影响。
         self.put("book/book.nw", book_src.replace(" essay book/b.nw;\n", ""))
         (self.root / "book/b.nw").unlink()
-        self.eventually(lambda: self.http_get(port, "/b.html")[0] == 404, "删篇后旧页清除")
-        self.assertFalse((self.root / "weave/b.html").exists())
+
+        def b_gone():
+            m = re.search(r'<script id="nw-data" type="application/json">(.*?)</script>',
+                          self.http_get(port, "/index.html")[2], re.S)
+            if not m:
+                return False
+            d = json.loads(m.group(1))
+            return all(p["path"] != "book/b.nw" for p in d["essays"]) and "乙篇正文" not in "\n".join(
+                l for pg in d["pages"] for x in pg["pieces"] if x["kind"] == "prose" for l in x["lines"])
+
+        self.eventually(b_gone, "删篇后载荷移除旧篇")
         self.assertEqual(self.read("weave/personal/notes.md"), "independent")
 
     def test_watch_out_dir_dot_never_wipes_sources(self):
@@ -1048,10 +1107,10 @@ file<c> main += << 甲 >>;
 """
         self.put("a.nw", a_src)
         proc, port, _ = self.start_server("watch", "-o", ".", "a.nw")
-        self.wait_http(proc, port, "/a.html")
-        self.assertIn("第一版", self.http_get(port, "/a.html")[2])
+        self.wait_http(proc, port, "/index.html")
+        self.assertIn("第一版", self.http_get(port, "/index.html")[2])
         self.put("a.nw", a_src.replace("第一版", "第二版"))
-        self.eventually(lambda: "第二版" in self.http_get(port, "/a.html")[2],
+        self.eventually(lambda: "第二版" in self.http_get(port, "/index.html")[2],
                         "输出到当前目录时也能重渲染")
         self.assertIn("第二版", self.read("a.nw"))
         self.assertIn("book demo", self.read("a.nw"))

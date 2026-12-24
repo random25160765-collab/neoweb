@@ -79,7 +79,7 @@ make crosscheck
 
 最早的办法是用破点重新铺一遍到临时目录，与工作区的 `tangle/` 逐字节比对。
 
-比对时要排除几样东西：`build/`（编译器写的）、`syntaxes/`（`gen-grammar.js` 写的）、`node_modules/` 与 `package-lock.json`（`npm` 写的）、`vendor/`（`make deps` 取来的 KaTeX，连 npm 都不是）、`icons/icon.png` 与 `LICENSE`（构建从仓库根拷的）、`*.vsix`（`vsce` 打的）。它们不是 tangle 的输出，而是 tangle 输出的下游，下游不该参与上游的对账，否则每次比对都会因为二进制不一样而失败，而那个失败没有任何信息量。
+早期比对时要排除 `build/`、`syntaxes/`、`node_modules/`、`vendor/`、拷进来的 `icons/icon.png` 与 `LICENSE`、`*.vsix`。它们不是 tangle 的输出，而是 tangle 输出的下游，下游不该参与上游的对账，否则每次比对都会因为二进制不一样而失败，而那个失败没有任何信息量。
 
 排除名单会随着项目生长，今天多一个插件，明天多一套阅读器资源。漏掉一项，两个实现明明相同也会报错。排除范围写宽了，真正的差异又会从眼前溜走。于是现在让破点和自举程序各领一个空目录，分别装配同一批输入。两个目录里的每一个字节都该参加比较。
 
@@ -87,7 +87,7 @@ make crosscheck
 
 `crosscheck` 通过的那一刻叫定点：两个实现对同一份源给出同一棵树。定点不是永久状态，改一次语法就要重新打一次。
 
-`check` 与 `test` 分工不同。`make check` 读的是书，跑的是 `nw tangle --check`：重复实现、未实现的引用、挂载冲突、书与部对不上，错在源里，而且一个字节都不写。`make test` 先用七十八个小用例检查破点。片段另配一本书收它，所以顺序规则也在用例里。接着用编译出来的 `nw` 跑十九项集成测试，其中知识切片、命名空间与 Callout、词汇与关系、结构断言、`file +=` 与 `verifies`、四反例与六篇小样本 `diff`、连写糖的编辑器语义分词各有独立用例；`serve` 的静态映射（目录兜底页、`no-store`、越界拦截、端口占用提示）与 `watch` 的一条命令预览（自动重渲染、写坏源保旧页并恢复、删篇清旧页、`-o .` 不删源）也各有独立用例。其中一项直接从第二章《两张纸，一个程序》取出两篇原稿，生成 C 程序，编译、运行，再核对网页上的跨篇链接。前者查这一版的书是否自洽，后者还要看读者照着书写，能否跑出书里说的结果。
+`check` 与 `test` 分工不同。`make check` 读的是书，跑的是 `nw tangle --check`：重复实现、未实现的引用、挂载冲突、书与部对不上，错在源里，而且一个字节都不写。`make test` 先用七十八个小用例检查破点。片段另配一本书收它，所以顺序规则也在用例里。接着用编译出来的 `nw` 跑集成测试（二十余项），其中知识切片、命名空间与 Callout、词汇与关系、结构断言、`file +=` 与 `verifies`、四反例与六篇小样本 `diff`、连写糖的编辑器语义分词各有独立用例；`serve` 的静态映射（目录兜底页、`no-store`、越界拦截、端口占用提示）与 `watch` 的一条命令预览（自动重渲染、写坏源保旧页并恢复、删篇清旧页、`-o .` 不删源）也各有独立用例。其中一项直接从第二章《两张纸，一个程序》取出两篇原稿，生成 C 程序，编译、运行，再核对阅读器载荷里的跨篇目标。前者查这一版的书是否自洽，后者还要看读者照着书写，能否跑出书里说的结果。
 
 ## 六、篇的路径里有空格
 
@@ -95,18 +95,18 @@ make crosscheck
 
 处理办法是把空格转义再交给两边：
 
+dir top += file<py> prepare-web;
+
 << 构建 >>= @
 	CXX      ?= g++
 	CXXFLAGS ?= -std=c++17 -Wall -Wextra
-	# pkg-config 给两样东西：头文件路径（--cflags）与链接参数（--libs）。只取后者会漏一样——
-	# Homebrew 的 cmark-gfm 是 keg-only，头不在默认搜索路径里，只在 #include 处失败。
-	PKGS = libcmark-gfm
-	ifneq ($(shell pkg-config --exists source-highlight && echo yes),)
-	PKGS += source-highlight
-	CPPFLAGS += -DNW_COLOR
-	endif
-	CPPFLAGS += -Itangle/build $(shell pkg-config --cflags $(PKGS))
-	LIBS := $(shell pkg-config --libs $(PKGS))
+	# C++ 只拼数据与外壳：Markdown、着色、公式都在浏览器里做，链接不再需要 cmark 或 source-highlight。
+	CPPFLAGS += -Itangle/build
+	# 阅读器前端由书里的 tangle/app/*.jsx 经 esbuild 现打；esbuild 与包 tarball 都 vendor 在仓库根的 vendor/web。
+	# 别的平台（如 macOS）把 ESBUILD 指向本机 esbuild 即可覆盖，其余规则不变。
+	ESBUILD  ?= vendor/web/esbuild
+	APP_JS   := tangle/build/app.js
+	WEB_STAMP := tangle/build/web.stamp
 	# 篇的路径带空格，make 按空白切词：把空格转义，make 与 sh 两边都认这个写法。
 	SRC      := $(shell find book -name '*.nw' | sort | sed 's/ /\\ /g')
 	# 二进制是 tangle 产物的下游，跟着产物一起放在 tangle/ 下。
@@ -144,9 +144,21 @@ make crosscheck
 		fi
 		@touch $@
 
-	$(NW): .tangle-stamp
+	# 先解 vendor 包（校验 sha512），再从书里的 JSX 现打 bundle。中间物全落在 tangle/build/ 下，
+	# 不进 tangle 的源树，所以 crosscheck 在空目录里只比 tangle 产物，碰不到 bundle。
+	$(WEB_STAMP): vendor/web/manifest.json $(wildcard vendor/web/packs/*.tgz) | .tangle-stamp
+		python3 tangle/prepare-web.py
+		@touch $@
+
+	$(APP_JS): .tangle-stamp $(WEB_STAMP)
+		NODE_PATH=tangle/build/web/node_modules $(ESBUILD) tangle/app/main.jsx \
+		  --bundle --minify --format=iife --target=es2020 --jsx=automatic \
+		  '--define:process.env.NODE_ENV="production"' --loader:.woff2=dataurl \
+		  --outfile=$(APP_JS)
+
+	$(NW): .tangle-stamp $(APP_JS)
 		python3 tangle/embed.py
-		$(CXX) $(CPPFLAGS) $(CXXFLAGS) -o $@ tangle/*.cpp $(LIBS)
+		$(CXX) $(CPPFLAGS) $(CXXFLAGS) -o $@ tangle/*.cpp
 
 	# 唯一一个往仓库外写东西的目标。两种装法各管一种情形：
 	# 目标已经是软链 → 只更新指向（开发时的装法，重编即生效）；
@@ -178,7 +190,7 @@ make crosscheck
 	md: $(NW)
 		@$(NW) weave --markdown -o weave-md $(SRC)
 
-	# 一条命令起预览：watch 先整站 weave 到 weave/，再守 http://localhost:$(PORT)/；
+	# 一条命令起预览：watch 先把单文件阅读器 weave 到 weave/index.html，再守 http://localhost:$(PORT)/；
 	# 传 book/ 目录而不是 $(SRC) 清单，新加一篇 .nw 也会自动纳入监视与重渲染。
 	serve: $(NW)
 		@$(NW) watch -p $(PORT) -o weave book
@@ -187,21 +199,9 @@ make crosscheck
 	# 要换就在命令行上给：make deps NPMFLAGS=--registry=https://registry.npmmirror.com
 	NPMFLAGS ?=
 
-	# KaTeX 只要它那份 JS：公式走 MathML，不需要 CSS 与六十个字体文件。
-	# 不装进系统（apt 的 katex 会连带换掉 node），也不进仓库——它只在构建时用一次。
-	# 变量必须写在 deps 之前：prereq 里的 $(KATEX) 是**读规则时**展开的，
-	# 写在后头就是个空字符串，deps 会静默地少一个依赖。
-	KATEX    := tangle/vendor/katex
-
-	$(KATEX): | .tangle-stamp
-		@mkdir -p tangle/vendor
-		@cd tangle/vendor && npm pack katex --silent $(NPMFLAGS) >/dev/null && \
-		  tar xzf katex-*.tgz && mv package katex && rm -f katex-*.tgz
-		@echo "  KATEX $(KATEX)"
-
-	# 块体着色要三个 Node 包。node_modules 不是这个仓库的东西，也不该是：
-	# 靠 npm 拿，靠 --prefix 落在插件目录里——vsce 打包时只认插件目录里的那一份。
-	deps: $(KATEX) | .tangle-stamp
+	# 插件的语法高亮要三个 Node 包，靠 npm 拿、靠 --prefix 落在插件目录里——vsce 打包时只认
+	# 插件目录里的那一份。阅读器前端不走这里：它的依赖已经 vendor 在 vendor/web，make 离线完成。
+	deps: | .tangle-stamp
 		npm install --prefix $(EDITOR) --no-audit --no-fund $(NPMFLAGS)
 
 	# 包里必须有的两份"仓库级事实"：商店图标与 LICENSE。tangle 只写挂进骨架的文件，
@@ -242,7 +242,7 @@ make crosscheck
 
 `sed 's/ /\\ /g'` 里那两个反斜杠是两个语言两层的事：`sed` 要一个反斜杠，写成 `\\`；而这段文字在 `$(shell …)` 里，交给 sh 之前不经 `make` 的转义。写错一层的表现是路径里多出一个反斜杠，`find` 找不到文件，报错却指向一行看起来完全正确的路径。
 
-二进制为什么在 `tangle/build/`：它由 `tangle/*.cpp` 编译而来，是 tangle 产物的下游。放在 `tangle/` 顶层会和源码混在一起，`ls` 又要靠后缀去分辨；放进 `build/` 之后，源码在 `tangle/`、编译物在 `tangle/build/`、站点在 `weave/`，三句话就说完了。`build/` 不在骨架里，它不是 tangle 铺出来的，是编译器写的。
+二进制为什么在 `tangle/build/`：它由 `tangle/*.cpp` 编译而来，是 tangle 产物的下游。放在 `tangle/` 顶层会和源码混在一起，`ls` 又要靠后缀去分辨；放进 `build/` 之后，源码在 `tangle/`、编译物与前端 bundle 在 `tangle/build/`、单文件阅读器在 `weave/index.html`，三句话就说完了。`build/` 不在骨架里，它不是 tangle 铺出来的，是编译器写的。
 
 `install` 只往用户自己的 bin 写。默认 `$(HOME)/.local/bin`，不碰 `/usr/local`：装进系统目录要 sudo，而构建不该替你提权。想换位置就给 `PREFIX`。
 
@@ -279,7 +279,7 @@ assert << 构建 >> uses << 运行回归测试 >> exactly 1;
 四样东西不由 tangle 管，各自的理由不同：
 
 - `node_modules`（`deps`）：别人的代码。产物里出现它就是往仓库里塞一份第三方的副本，而且是一份没人知道版本的副本。
-- `vendor/katex`（`deps` 顺带取的）：公式排版的那份 JS。它只在 `weave` 时用一次，用完就不该再出现在任何产物里，所以它连 `node_modules` 都不进，单独躺在 `tangle/vendor/`。`deps` 用 `npm pack` 取 tarball 再解，比 `npm install` 少一层 `package.json` 的改动。
+- `vendor/web`（仓库根）：阅读器前端的离线构建输入——esbuild 二进制、依赖 tarball 与字体。它不属于 `tangle/`，所以破点与 `nw` 在临时目录里比对 tangle 树时不会带上它。
 - `syntaxes/nw.tmLanguage.json`（`make grammar`）：生成器的产物。它的源头在 `gen-grammar.js`，所以 `ext` 和 `vsix` 都会先跑生成器，打包前还要确认文件确实存在。静默打一个没有语法的包，装上去的人看到的是高亮坏了，而不是少跑了一条命令。
 - `icons/icon.png` 与 `LICENSE`（`cp` 两条）：仓库级事实，包内只需要副本。图标是二进制，硬塞进 `.nw` 会让一份 tex 源里躺着一串 base64；LICENSE 是仓库根那一条 GPL，包里不该有第二份被编辑过的文本。
 
@@ -292,7 +292,7 @@ assert << 构建 >> uses << 运行回归测试 >> exactly 1;
 ```
 git clone <repo> && cd neoweb
 make            # 转发层铺出 tangle/，再编译出 tangle/build/nw
-make web        # 铺出 weave/ 那本书
+make web        # 生成 weave/index.html 单文件阅读器
 make serve      # 一条命令：渲染整站并起到 http://localhost:8080/，改 .nw 自动重渲染（换端口 PORT=8081）
 make crosscheck # 两个实现是否还一致
 ```
@@ -306,3 +306,71 @@ find book -name '*.nw' -exec python3 bootstrap.py tangle -o tangle {} +
 ```
 
 不能写成 `$(find book -name '*.nw')`：命令替换的结果会被 shell 按空格切开，而本书的路径里就有空格（`book/Chapter 1/…`），切开之后破点收到的是半条路径。`-exec … {} +` 让 `find` 自己把文件交出去，不经过 shell 的分词；`-print0 | xargs -0` 也行，但多一节管道，还多一个"这台机器有没有 `xargs`"的假设。
+
+## 九、阅读器前端的离线装配
+
+阅读器前端的源码写在第五章的 `tangle/app/` 里（JSX、JS、CSS），依赖来自仓库根的 `vendor/web/`：
+
+- `esbuild`：Linux x64 的 esbuild 静态可执行文件，随仓库分发，`chmod +x` 后直接运行，不需要 Node 编译 esbuild，也不需要 `node_modules/.bin`。Makefile 里 `ESBUILD ?=` 允许在别的平台覆盖成本机安装的 esbuild。
+- `packs/*.tgz` 与 `manifest.json`：React、markdown-it、highlight.js、KaTeX 及各自传递依赖的固定版本 tarball，外加 sha512 完整性值。`manifest.json` 就是锁文件；包版本与哈希对不上时宁可停构建，也不悄悄拿另一份代码打进去。
+- `fonts/`：内嵌进 CSS 的几份西文 `woff2` 子集（Inter、Newsreader、IBM Plex Mono 的 latin 子集），由 esbuild 的 `loader:.woff2=dataurl` 转成 data URL 写进单文件 HTML。
+
+`prepare-web.py` 做两件事：校验每个 tarball 的 sha512 并解到 `tangle/build/web/node_modules/`（每次先清空重建，保证不留上一个版本的残留目录）；再从 KaTeX 的 `katex.min.css` 生成一份只留 `woff2` 的 `katex-slim.css`——原 CSS 的每个 `src` 同时列了 woff2、woff、ttf 三种格式，原样打包会把六十套字体各带三份。把非 woff2 的后半截 URL 剥掉后，字体载荷只剩原来三分之一。它和原文件放在同一目录，所以相对路径 `fonts/…` 不用改。
+
+esbuild 用 `NODE_PATH=tangle/build/web/node_modules` 找到这些包，把 JSX、CSS 和字体打成一个 `tangle/build/app.js` 与 `tangle/build/app.css`，随后 `embed.py` 把它们嵌进 `nw` 的 `reader.hpp`。因此**打出来的 `nw` 在别的机器上跑 `nw weave` 时不再需要 esbuild 或 Node**，只需在重新编译 `nw` 构建前端时跑一次 esbuild。这些步骤全在 `tangle/build/` 下完成，不往 tangle 的输出树里多写一个字节，`crosscheck` 的两个空目录比对因此完全感知不到它们。
+
+file<py> prepare-web @
+	<< 离线解包 vendor >>
+~@
+
+<< 离线解包 vendor >>= @
+	import base64
+	import hashlib
+	import json
+	import re
+	import shutil
+	import tarfile
+	from pathlib import Path
+
+	# tangle/prepare-web.py：仓库根是上一级，tangle 目录是脚本所在目录。
+	tangle_dir = Path(__file__).resolve().parent
+	repo = tangle_dir.parent
+	vendor = repo / 'vendor' / 'web'
+	out_root = tangle_dir / 'build' / 'web' / 'node_modules'
+
+	manifest = json.loads((vendor / 'manifest.json').read_text(encoding='utf-8'))
+	if out_root.exists():
+	    shutil.rmtree(out_root)
+	out_root.mkdir(parents=True, exist_ok=True)
+
+	for pkg in manifest['packages']:
+	    tgz = vendor / pkg['file']
+	    digest = base64.b64encode(hashlib.sha512(tgz.read_bytes()).digest()).decode('ascii')
+	    want = pkg['integrity'].split('-', 1)[1] if '-' in pkg['integrity'] else ''
+	    if digest != want:
+	        raise SystemExit(f'校验失败：{tgz} 的 sha512 与 manifest 不符')
+	    dest_dir = out_root / pkg['name']
+	    dest_dir.mkdir(parents=True, exist_ok=True)
+	    with tarfile.open(tgz, 'r:gz') as tf:
+	        for m in tf.getmembers():
+	            parts = m.name.split('/', 1)
+	            if len(parts) != 2 or not parts[1]:
+	                continue
+	            rel = parts[1]
+	            target = (dest_dir / rel).resolve()
+	            if not str(target).startswith(str(dest_dir.resolve()) + '/'):
+	                continue
+	            if m.isdir():
+	                target.mkdir(parents=True, exist_ok=True)
+	            elif m.isfile():
+	                target.parent.mkdir(parents=True, exist_ok=True)
+	                target.write_bytes(tf.extractfile(m).read())
+
+	# KaTeX 只保留 woff2：原 CSS 每个 src 后面还跟着 woff 与 ttf 两组 url()。
+	katex_dist = out_root / 'katex' / 'dist'
+	css = (katex_dist / 'katex.min.css').read_text(encoding='utf-8')
+	slim = re.sub(r'src:\s*url\(([^)]+\.woff2)\)[^;}]*', r'src:url(\1)', css)
+	(katex_dist / 'katex-slim.css').write_text(slim, encoding='utf-8')
+~@
+
+`prepare-web.py` 挂在 `top` 上，所以破点铺 `tangle/` 时它也会一并出现，文件名与行内容都参与 `crosscheck`。`WEB_STAMP` 依赖 `vendor/web/manifest.json` 与全部 `.tgz`，只有 vendor 变了才重新解包；`APP_JS` 依赖 `.tangle-stamp` 与 `WEB_STAMP`，书里的 JSX 或样式一改就会重打。解包时拒绝越出目标目录的路径（`..` 或绝对路径），即使有人换了一个坏 tarball 也写不进别处。

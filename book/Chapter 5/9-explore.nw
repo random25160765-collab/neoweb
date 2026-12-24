@@ -1,0 +1,337 @@
+# 源码树与命名空间面板
+
+这一篇 tangle 进 `tangle/app/explore.jsx` 的前半部分：带产物文件树的源码溯源场景，以及嵌进图谱左栏的命名空间树面板。图谱场景和全局搜索弹窗在下一篇，两篇往同一个 `file<jsx> explore` 里接各自命名的块。
+
+## 一、源码场景：产物文件树与逐行溯源
+
+左栏不按字典序平铺 42 条完整路径——平铺列表里 `examples/` 和 `editor/tools/` 的文件混在一起，看不出目录归属。这里按路径切分出目录层级建 `buildFileTree`：目录排在文件前、各自按自然序（数字按数值比）排列，目录行右侧的小数字是它包含的文件总数；点目录折叠/展开（`openMap` 缺省展开，「全部收起/全部展开」一键切换），点文件行右侧单名即选中（`title` 给完整路径）。筛选框按完整路径匹配，输入词时祖先目录强制展开、只显示命中文件所在的分支。
+
+源码场景回答的不是"这块怎么写"，而是"最后落盘的文件长什么样、这一行是从哪一行原稿来的"。`data.files` 里每一行是 `[chunk 下标, 源行号, 文本]`。代码区只分两列：窄行号槽紧贴代码正文，代码按文件扩展名整文件过一遍 highlight.js（`useMemo` 按选中文件缓存一次，切文件才重算），`tab-size` 与 `.code-body` 一致用 4，字体显式继承 `--mono`，中文注释回退到内嵌的思源黑体而不是系统宋体。
+
+来源信息不占常驻列——若每行都摆一个两三厘米宽的「块名 · 行号」中格，行号与代码会被隔出一道空沟。这里改成两层：相邻行来自同一 chunk 时只用一个极淡的分隔线提示块边界（`.blk-start`）；鼠标悬停某行或点行号选中某行时，行右侧浮出 `.origin` 小胶囊（`块名 · 源行号`），点它直接跳回正稿对应源行。
+
+复制按钮兼容剪贴板 API 与 `file://` 下的降级（建一个临时 `textarea` 选中后 `execCommand('copy')`），按钮文字短暂变成「已复制」再恢复。
+
+<< 源码场景 >>= @
+	import React, { useState, useEffect, useMemo, useRef, useLayoutEffect } from 'react'
+	import { Icon } from './icons.jsx'
+	import { ChunkCard, NoteCard } from './cards.jsx'
+	import { highlightLines } from './markdown.js'
+
+	function fileLangOf(name) {
+	  const base = name.split('/').pop() || ''
+	  if (/^makefile$/i.test(base)) return 'make'
+	  const dot = base.lastIndexOf('.')
+	  return dot >= 0 ? base.slice(dot + 1) : ''
+	}
+
+	function buildFileTree(files) {
+	  const root = { name: '', path: '', dirs: new Map(), files: [] }
+	  for (const f of files) {
+	    const segs = f.name.split('/')
+	    let cur = root
+	    for (let i = 0; i < segs.length - 1; i++) {
+	      const p = cur.path ? cur.path + '/' + segs[i] : segs[i]
+	      if (!cur.dirs.has(segs[i])) cur.dirs.set(segs[i], { name: segs[i], path: p, dirs: new Map(), files: [] })
+	      cur = cur.dirs.get(segs[i])
+	    }
+	    cur.files.push(f)
+	  }
+	  const cmp = (a, b) => a.localeCompare(b, undefined, { numeric: true })
+	  const finish = n => {
+	    const dirs = Array.from(n.dirs.values()).sort((a, b) => cmp(a.name, b.name)).map(finish)
+	    const leafFiles = n.files.slice().sort((a, b) => cmp(a.name, b.name))
+	    return { ...n, dirs, files: leafFiles, count: leafFiles.length + dirs.reduce((s, d) => s + d.count, 0) }
+	  }
+	  return finish(root)
+	}
+
+	function filterFileTree(node, q) {
+	  if (!q) return node
+	  const leafFiles = node.files.filter(f => f.name.toLowerCase().includes(q))
+	  const dirs = node.dirs.map(d => filterFileTree(d, q)).filter(Boolean)
+	  return (leafFiles.length || dirs.length) ? { ...node, files: leafFiles, dirs } : null
+	}
+
+	function collectDirPaths(node) {
+	  const out = []
+	  const walk = n => { for (const d of n.dirs) { out.push(d.path); walk(d) } }
+	  walk(node)
+	  return out
+	}
+
+	function FileTreeLevel({ node, nav, selName, openMap, setOpenMap, q }) {
+	  const renderDir = d => {
+	    const open = q ? true : openMap[d.path] !== false
+	    return (
+	      <div className="ft-branch-group" key={d.path}>
+	        <button type="button" className="ft-row ft-branch" title={d.path} aria-expanded={open}
+	          onClick={() => setOpenMap(m => ({ ...m, [d.path]: !open }))}>
+	          <Icon name="chevron" size={13} className={'ft-caret' + (open ? ' open' : '')}/>
+	          <Icon name="folder" size={14} className="ft-folder"/>
+	          <span className="ft-label">{d.name}</span>
+	          <small className="ft-count">{d.count}</small>
+	        </button>
+	        {open && (
+	          <div className="ft-kids">
+	            <FileTreeLevel node={d} nav={nav} selName={selName} openMap={openMap} setOpenMap={setOpenMap} q={q}/>
+	          </div>
+	        )}
+	      </div>
+	    )
+	  }
+	  return (
+	    <>
+	      {node.dirs.map(renderDir)}
+	      {node.files.map(f => {
+	        const here = f.name === selName
+	        return (
+	          <a key={f.name} className={'src-link ft-row ft-leaf' + (here ? ' here' : '')} title={f.name}
+	            data-file={f.name} href={nav.source(f.name)}>
+	            <span className="ft-caret-sp"/>
+	            <span className="ft-lead-ic"><Icon name="file" size={14} className="ft-file-ic"/></span>
+	            <span className="ft-label">{f.name.split('/').pop()}</span>
+	          </a>
+        )
+      })}
+	    </>
+	  )
+	}
+
+	export function SourceScene({ ctx }) {
+	  const { data, nav, route } = ctx
+	  const files = data.files
+	  const selectedName = route.query.get('file')
+	  const lineParam = Number(route.query.get('line')) || 0
+	  const [filter, setFilter] = useState('')
+	  const [copied, setCopied] = useState(false)
+	  const [openMap, setOpenMap] = useState({})
+	  const sel = files.find(f => f.name === selectedName) ||
+	    files.find(f => /(^|\/)main\.[^.]+$/.test(f.name)) ||
+	    files.find(f => f.lines.length > 0) || files[0]
+	  const fileTree = useMemo(() => buildFileTree(files), [files])
+	  const dirPaths = useMemo(() => collectDirPaths(fileTree), [fileTree])
+	  const allClosed = dirPaths.length > 0 && dirPaths.every(p => openMap[p] === false)
+	  const toggleAllDirs = () => {
+	    const next = {}
+	    for (const p of dirPaths) next[p] = allClosed
+	    setOpenMap(next)
+	  }
+	  const highlighted = useMemo(
+	    () => sel ? highlightLines(sel.lines.map(l => l[2]), fileLangOf(sel.name)) : [],
+	    [sel]
+	  )
+	  const q = filter.trim().toLowerCase()
+	  const viewTree = useMemo(() => filterFileTree(fileTree, q), [fileTree, q])
+
+	  useEffect(() => {
+	    if (lineParam > 0) {
+	      const row = document.getElementById('L' + lineParam)
+	      if (row) row.scrollIntoView({ block: 'center' })
+	    }
+	  }, [selectedName, lineParam, sel?.name])
+
+	  if (!files.length || !sel) return <main className="page-wrap"><h1>没有产物文件</h1></main>
+
+	  const text = sel.lines.map(l => l[2]).join('\n') + '\n'
+	  const doCopy = async () => {
+	    let ok = false
+	    try { await navigator.clipboard.writeText(text); ok = true } catch {}
+	    if (!ok) {
+	      const ta = document.createElement('textarea')
+	      ta.value = text
+	      ta.style.position = 'fixed'
+	      ta.style.left = '-9999px'
+	      document.body.appendChild(ta)
+	      ta.select()
+	      try { ok = document.execCommand('copy') } catch {}
+	      ta.remove()
+	    }
+	    setCopied(ok)
+	    setTimeout(() => setCopied(false), 1500)
+	  }
+
+	  const traceLine = lineParam > 0 ? sel.lines[lineParam - 1] : null
+	  const traceChunk = traceLine && traceLine[0] >= 0 ? data.chunks[traceLine[0]] : null
+
+	  return (
+	    <div className="source-layout">
+	      <aside className="src-side" aria-label="产物文件树">
+	        <div className="src-filter">
+	          <div className="src-filter-head">
+	            <h2>产物文件 · {files.length}</h2>
+	            {dirPaths.length > 0 && <button type="button" className="ft-fold-all icon-btn" aria-label={allClosed ? '全部展开' : '全部收起'} title={allClosed ? '全部展开' : '全部收起'} onClick={toggleAllDirs}><Icon name={allClosed ? 'chevronsDown' : 'chevronsUp'} size={16}/></button>}
+	          </div>
+	          <input type="search" placeholder="筛选文件路径" aria-label="筛选产物文件" value={filter} onChange={e => setFilter(e.target.value)}/>
+	        </div>
+	        <div className="ftree src-tree">
+	          {viewTree && <FileTreeLevel node={viewTree} nav={nav} selName={sel.name} openMap={openMap} setOpenMap={setOpenMap} q={q}/>}
+	        </div>
+	      </aside>
+	      <main className="src-pane">
+	        <div className="source-top">
+	          <div><h1>{sel.name}</h1><small>{sel.lines.length} 行 · 点任意行查看来源，行右侧「块名 · 源行」可跳回正稿</small></div>
+	          <button type="button" className="copy-btn icon-btn boxed" aria-label={copied ? '已复制' : '复制文件'} title={copied ? '已复制' : '复制文件'} onClick={doCopy}><Icon name={copied ? 'check' : 'copy'} size={16}/></button>
+	        </div>
+	        {sel.roots.length > 0 && (
+	          <div className="roots">
+	            <span className="roots-label">直接接入</span>
+	            {[...new Set(sel.roots)].filter(id => id >= 0 && data.chunks[id]).map(id => (
+	              <a key={id} href={data.chunks[id].essaySlug ? nav.read(data.chunks[id].essaySlug, 'c-' + id) : undefined}>{data.chunks[id].name}</a>
+	            ))}
+	          </div>
+        )}
+	        {sel.error ? <p className="miss">{sel.error}</p> : (
+	          <div className="listing">
+	            {sel.lines.map(([cid, no], i) => {
+	              const ch = cid >= 0 ? data.chunks[cid] : null
+	              const prevCid = i > 0 ? sel.lines[i - 1][0] : cid
+	              const blkStart = cid >= 0 && cid !== prevCid
+	              const rowCls = 'src-row' + (i + 1 === lineParam ? ' lit' : '') + (blkStart ? ' blk-start' : '')
+	              return (
+	                <div className={rowCls} id={'L' + (i + 1)} key={i}
+	                  onClick={e => { if (!e.target.closest('a')) location.hash = nav.source(sel.name, i + 1) }}>
+	                  <a className="num" href={nav.source(sel.name, i + 1)}>{i + 1}</a>
+	                  <code dangerouslySetInnerHTML={{ __html: highlighted[i] || '' }}/>
+	                  <span className="origin-cell">
+	                    {ch && no ? <a className="origin" href={ch.essaySlug ? nav.read(ch.essaySlug, 'c-' + ch.id, no) : undefined} title={ch.file + ':' + no}>{ch.name} · {no}</a> : null}
+	                  </span>
+	                </div>
+	              )
+	            })}
+	          </div>
+        )}
+	        {traceChunk && (
+	          <div className="src-trace-bar trace">
+	            <span>{traceChunk.file} · 第 {traceLine[1]} 行（{traceChunk.name}）</span>
+	            {traceChunk.essaySlug && <a href={nav.read(traceChunk.essaySlug, 'c-' + traceChunk.id, traceLine[1])}>在正文中打开 ↗</a>}
+	          </div>
+        )}
+	      </main>
+	    </div>
+	  )
+	}
+~@
+
+选中行的来源摘要写在 `.src-trace-bar` 里：带 `line` 参数的深链进入时，`useEffect` 已经把对应行滚到视口正中（`.src-row.lit` 高亮），该行的 `.origin` 胶囊保持常显、可点回正稿。点行内空白处改 `location.hash` 只换查询串不刷新页面， `.num` 仍是标准 `<a href>` 深链。正文那一侧则由 `ChunkCard` 在卡片上方显示带底色的 `.trace` 条并高亮该行代码。
+
+## 二、命名空间树面板：并入图谱左栏的结构视图
+
+结构不再单占一个顶栏页签：文件归属已经在源码页的文件树里，而命名空间结构本质是「换个坐标系挑一个块来看它的关系」——挑出来的块直接喂给图谱，两者天然是一件事。命名空间面板因此做成嵌进图谱左栏的 `NsTreePanel`，顶栏为阅读、文档、源码、结构四个场景；旧地址 `#/structure` 仍由外壳接住并直接打开结构（图谱）场景，命名空间树常驻左栏。
+
+面板里每个块恰好出现一次，外层 `<div className="ns-leaf">` 挂全局唯一的 `id="q-<chunkIdx>"` 与 `data-chunk` 属性；分支行是带 chevron 与文件夹图标的 `.ft-branch` 按钮，叶子点下去走 `nav.graph('c' + id)` 直接切换图谱中心节点，当前中心节点在树里高亮（`.here`）。叶子外层的 `id` 不与链接混用，保持一棵树里 id 唯一。
+
+折叠状态由 `GraphScene` 持有的 `openMap` 存 `'ns:' + full → 是否展开`（缺省展开），筛选输入框放在图谱左栏统一的吸顶 `.src-filter` 里（`nsQ` 经 `q` prop 传下），同一行右侧紧跟「全部展开」「全部收起」两个图标按钮（`nsOpenState(data, open)` 一次算出新 map，图标双箭头 `chevronsDown`/`chevronsUp`）。筛选词非空时所有命中枝强制展开（`filterNs` 纯函数返回子树或 `null`），清空后回到读者自己的折叠状态。`selectedKey` 变化时只在左栏滚动容器内调整 `scrollTop`，不让 `scrollIntoView` 把右侧正文看板也带滚。
+
+<< 命名空间面板 >>= @
+	function buildNsTree(data) {
+	  const root = { name: '', full: '', dirs: new Map(), leaves: [] }
+	  const ensure = parts => {
+	    let cur = root, full = ''
+	    for (const seg of parts) {
+	      if (!seg) continue
+	      full = full ? full + '::' + seg : seg
+	      if (!cur.dirs.has(seg)) cur.dirs.set(seg, { name: seg, full, dirs: new Map(), leaves: [] })
+	      cur = cur.dirs.get(seg)
+	    }
+	    return cur
+	  }
+	  for (const ns of data.namespaces) ensure(ns.split('::'))
+	  for (const c of data.chunks) {
+	    const segs = c.name.split('::')
+	    const parent = ensure(segs.slice(0, -1))
+	    parent.leaves.push({ c, label: segs[segs.length - 1] })
+	  }
+	  const finish = n => ({
+	    ...n,
+	    dirsArr: Array.from(n.dirs.values()).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true })).map(finish),
+	    leaves: n.leaves.slice().sort((a, b) => a.c.id - b.c.id),
+	  })
+	  return finish(root)
+	}
+
+	function filterNs(node, q) {
+	  if (!q) return node
+	  const self = node.full.toLowerCase().includes(q)
+	  const leaves = self ? node.leaves : node.leaves.filter(l => l.c.name.toLowerCase().includes(q))
+	  const dirsArr = self ? node.dirsArr : node.dirsArr.map(d => filterNs(d, q)).filter(Boolean)
+	  return (self || leaves.length || dirsArr.length) ? { ...node, leaves, dirsArr } : null
+	}
+
+	function NsTreeLevel({ node, nav, selectedKey, openMap, setOpenMap, q }) {
+	  return (
+	    <>
+	      {node.dirsArr.map(d => {
+	        const id = 'ns:' + d.full
+	        const open = q ? true : openMap[id] !== false
+	        return (
+	          <div className="ft-branch-group" key={id}>
+	            <button type="button" className="ft-row ft-branch" title={d.full} aria-expanded={open}
+	              onClick={() => setOpenMap(m => ({ ...m, [id]: !open }))}>
+	              <Icon name="chevron" size={13} className={'ft-caret' + (open ? ' open' : '')}/>
+	              <Icon name="folder" size={14} className="ft-folder"/>
+	              <span className="ft-label">{d.name}</span>
+	            </button>
+	            {open && (
+	              <div className="ft-kids">
+	                <NsTreeLevel node={d} nav={nav} selectedKey={selectedKey} openMap={openMap} setOpenMap={setOpenMap} q={q}/>
+	              </div>
+	            )}
+	          </div>
+	        )
+      })}
+	      {node.leaves.map(l => {
+	        const key = 'c' + l.c.id
+	        return (
+	          <div className="ns-leaf" id={'q-' + l.c.id} data-chunk={l.c.id} key={l.c.id}>
+	            <a className={'ft-row ft-leaf' + (key === selectedKey ? ' here' : '')} title={l.c.name + ' · ' + l.c.file} href={nav.graph(key)}>
+	              <span className="ft-caret-sp"/><span className="ft-lead-ic"><span className="ft-dot"/></span><span className="ft-label">{l.label}</span>
+	            </a>
+	          </div>
+	        )
+      })}
+	    </>
+	  )
+	}
+
+	function nsOpenState(data, open) {
+	  const next = {}
+	  const walk = n => { for (const d of n.dirsArr) { next['ns:' + d.full] = open; walk(d) } }
+	  walk(buildNsTree(data))
+	  return next
+	}
+
+	export function NsTreePanel({ ctx, selectedKey, q, openMap, setOpenMap }) {
+	  const { data, nav } = ctx
+	  const initRef = useRef(false)
+	  const nsTree = useMemo(() => buildNsTree(data), [data])
+	  const query = (q || '').trim().toLowerCase()
+
+	  useEffect(() => {
+	    if (!initRef.current) { initRef.current = true; return }
+	    const el = document.querySelector('.ns-tree .ft-leaf.here')
+	    const box = el && el.closest('.graph-side')
+	    if (el && box) {
+	      const r = el.getBoundingClientRect(), b = box.getBoundingClientRect()
+	      if (r.top < b.top + 110 || r.bottom > b.bottom - 24) box.scrollTop += r.top - b.top - 160
+	    }
+	  }, [selectedKey])
+
+	  const rootNsView = query ? (filterNs(nsTree, query) || { ...nsTree, dirsArr: [], leaves: [] }) : nsTree
+
+	  return (
+	    <div className="ns-tree ftree">
+	      <NsTreeLevel node={rootNsView} nav={nav} selectedKey={selectedKey} openMap={openMap} setOpenMap={setOpenMap} q={query}/>
+	    </div>
+	  )
+	}
+~@
+
+`file<jsx> explore` 的完整清单由四块组成：源码场景、命名空间面板，加上下一篇《图谱与全局检索》定义的图谱场景与搜索弹窗。命名空间面板排在图谱场景之前，同处一个模块作用域，`GraphScene` 可以直接渲染 `<NsTreePanel>` 而不必再 import。
+
+file<jsx> explore @
+	<< 源码场景 >>
+	<< 命名空间面板 >>
+	<< 图谱场景 >>
+	<< 搜索弹窗 >>
+~@
