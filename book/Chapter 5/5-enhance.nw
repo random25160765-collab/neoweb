@@ -1,16 +1,16 @@
 # 浏览器里的散文排版
 
-旧 weave 在 C++ 里用 cmark-gfm 把散文转成 HTML，再在写盘前跑 node 调 KaTeX、跑系统 `dot` 做增强。前端全渲染之后，这一步整个搬进浏览器：这一篇 tangle 出的 `tangle/app/markdown.js` 是前端唯一负责把原稿文字变成 HTML 字符串的模块，组件层只管状态和交互。
+旧 weave 在 C++ 中使用 cmark-gfm 把散文转换为 HTML，再在写盘前通过 Node 调用 KaTeX、调用系统 `dot` 做增强。前端全渲染之后，这一步整体移入浏览器：这一篇生成的 `tangle/app/markdown.js` 是前端唯一负责把原稿文字转换为 HTML 字符串的模块，组件层只负责状态与交互。
 
-交给成熟库的理由和从前一样：Markdown 的表格对齐、嵌套列表、反引号与括号嵌套有几十个边界条件，不在书稿里重造。变的只是它运行的位置——从编译期的一次性渲染，变成浏览器里按需渲染，状态留在 React 手里。
+使用成熟库的理由与以前相同：Markdown 的表格对齐、嵌套列表、反引号与括号嵌套存在几十个边界条件，不值得在书稿中重新实现。变化的是运行位置——从编译期的一次性渲染变成浏览器中按需渲染，状态保留在 React 中。
 
 ## 一、语言与高亮
 
-highlight.js 按需注册本书实际用到的语言，不把整份语言包（上百种语言）塞进单文件。`hljsName` 把 C++ 传来的产物后缀（`cpp`、`h`、`py`、`js`、`make` 等）翻成 highlight.js 的语言名；查不到表就返回空串，调用方退回纯文本，绝不因为代码样式抛错。
+highlight.js 按需注册本书实际使用的语言，不把完整语言包（上百种语言）放进单文件。`hljsName` 把 C++ 传来的产物后缀（`cpp`、`h`、`py`、`js`、`make` 等）映射为 highlight.js 的语言名；查不到时返回空串，调用方退回纯文本，不会因为代码着色而抛出异常。
 
-分行高亮是这一块最容易写错的地方：如果连续代码里有一段多行注释，`hljs` 给出的 HTML 里 `<span class="hljs-comment">` 会跨越好几行，天真地 `split('\n')` 会把后几行截在没有标签的裸文本里、把前半行的标签留成未闭合。下面的 `splitHighlighted` 在扫描时维护一个当前打开的标签栈：遇到换行，先把开着的标签按逆序关上，换行后再按原顺序重新打开。行数因此严格等于原行数，每行 HTML 各自闭合。
+分行高亮是这一块最容易出错的地方：如果连续的代码中包含多行注释，`hljs` 输出的 HTML 中 `<span class="hljs-comment">` 会跨越几行，直接 `split('\n')` 会把后几行截在无标签的裸文本中，并把前一行的标签留成未闭合。下面的 `splitHighlighted` 在扫描时维护当前打开的标签栈：遇到换行，先按逆序关闭已打开的标签，换行后再按原顺序重新打开。行数因此严格等于原行数，每行 HTML 各自闭合。
 
-`highlightLines` 的输入数组用 `null` 标出实例行占位（普通行传字符串）。遇到 `null` 时切出前面的连续普通段去着色，实例行那一格留 `null`，由组件层填链接内容。这样即使实例行前后都有多行注释，也不会把注释颜色串到实例链接上，且循环遇到 `null` 显式前进一步，不会原地打转。
+`highlightLines` 的输入数组用 `null` 标记实例行占位（普通行传入字符串）。遇到 `null` 时，先取出前面的连续普通段进行着色，实例行位置保留 `null`，由组件层填入链接内容。这样即使实例行前后都有多行注释，也不会把注释颜色带入实例链接，而且循环遇到 `null` 时显式前进一步，不会原地停留。
 
 << 高亮工具 >>= @
 	import hljs from 'highlight.js/lib/core'
@@ -111,20 +111,20 @@ highlight.js 按需注册本书实际用到的语言，不把整份语言包（�
 	}
 ~@
 
-`splitHighlighted` 的正则只用一个捕获组包住三种分支（开 span、闭 span、换行），这样 `m[1]` 在换行命中时就是 `'\n'`，不会落到 `undefined` 分支里。末尾若还有没遇上换行的残余字符串才补最后一行，恰好等于原行数时不会多出一行空行。
+`splitHighlighted` 的正则只使用一个捕获组覆盖三种分支（打开 span、关闭 span、换行），因此 `m[1]` 在命中换行时就是 `'\n'`，不会落入 `undefined` 分支。只有末尾还存在没有遇到换行的剩余字符串时，才补上最后一行；恰好等于原行数时不会多出空行。
 
 ## 二、公式、引用与代码围栏
 
-公式在 markdown-it 里分两条规则：
+公式在 markdown-it 中分为两条规则：
 
-- 行内规则同时认 `$…$` 与 `$$…$$`（同一行内的双美元按块级 `displayMode` 排），跳过前一个是反斜杠的 `\$`；
-- 块规则认行首 `$$` 起、到行尾或后续某行 `$$` 止的整段公式，产出 `math_block` token，进分块流程，因此块级公式同样有自己的 `p-<源行号>` 锚点。
+- 行内规则同时识别 `$…$` 与 `$$…$$`（同一行内的双美元按块级 `displayMode` 排版），并跳过前面带反斜杠的 `\$`；
+- 块规则识别行首 `$$` 开始、到行尾或后续某行 `$$` 结束的整段公式，生成 `math_block` token 并进入分块流程，因此块级公式同样拥有自己的 `p-<源行号>` 锚点。
 
-KaTeX 用 `output: 'html'` 加 `katex-slim.css`（woff2 字体内嵌）：版式稳定、带完整 TeX 字体轮廓。`throwOnError: true` 外面套 `try/catch`：式子写错时返回转义后的原始 `$…$` 字符串，失败时显示的内容比成功前一个字不少。
+KaTeX 使用 `output: 'html'` 和 `katex-slim.css`（内嵌 woff2 字体）：版式稳定，带有完整的 TeX 字体轮廓。`throwOnError: true` 外面套 `try/catch`：公式写错时返回转义后的原始 `$…$` 字符串，失败时显示的内容不比成功时少。
 
-`dot` / `graphviz` 围栏的渲染规则只吐一个 `<div class="dot-slot" data-src="…"></div>`，DOT 源经 `encodeURIComponent` 编码放进 `data-src`（编码结果不含引号、尖括号或 `&`，属性绝对安全）。真正的图由 React 的 `<RichHtml>` 组件找到这些槽位、用 portal 挂 `<DotGraph>` 去读 `data-src` 异步画。槽位自带源文本，就算页面多处图块顺序变化，也不会张冠李戴。
+`dot` / `graphviz` 围栏的渲染规则只输出一个 `<div class="dot-slot" data-src="…"></div>`，DOT 源经 `encodeURIComponent` 编码后放进 `data-src`（编码结果不含引号、尖括号或 `&`，属性总是安全的）。真正的图由 React 的 `<RichHtml>` 组件找到这些槽位，用 portal 挂载 `<DotGraph>`，读取 `data-src` 后异步绘制。槽位自带源文本，即使页面中图块顺序变化，也不会对应错内容。
 
-引用占位符不能靠 markdown-it 的 inline 规则接：默认的 `text` 规则会把普通字符一路吞到下一个标点或空格，中文句子里占位符前后的汉字都是普通字符，`NWCITE…` 会被整段吞进一个 `text` token 里而根本轮不到后面的规则。所以改用 markdown-it 的 `core` 规则挂在 `inline` 规则之后：遍历所有 `inline` token 的 `children`，把含占位符的 `text` token 精确切开、换成 `nw_cite` token，同时核对键在当前 `slots` 表里确实存在才替换——作者手写的同形字符串不会被误吞。
+引用占位符不能靠 markdown-it 的 inline 规则接收：默认的 `text` 规则会把普通字符一路吞到下一个标点或空格，中文句子中占位符前后的汉字都是普通字符，`NWCITE…` 会被整段吞入一个 `text` token，后面的规则根本没有机会处理。因此改用 markdown-it 的 `core` 规则，挂在 `inline` 规则之后：遍历所有 `inline` token 的 `children`，把包含占位符的 `text` token 精确切开并替换为 `nw_cite` token，同时核对键在当前 `slots` 表中确实存在才替换——作者手写的同形字符串不会被误替换。
 
 << Markdown 插件 >>= @
 	import MarkdownIt from 'markdown-it'
@@ -241,17 +241,17 @@ KaTeX 用 `output: 'html'` 加 `katex-slim.css`（woff2 字体内嵌）：版式
 	  `<span class="img-note">［图：${escapeHtml(tokens[idx].attrGet('src') || '')}］</span>`
 ~@
 
-`mathBlockRule` 多行分支里取区间用 `state.src.slice(start + 2, a + line.lastIndexOf('$$'))`：`a` 是闭合行行首字节偏移，`line.lastIndexOf('$$')` 是闭合标记在该行的位置，两者相加正好落在闭合 `$$` 的开头，`slice` 出来就是不含定界符的正文。中间多行原样保留换行，KaTeX 对换行敏感的环境（如矩阵）因此不丢结构。
+`mathBlockRule` 的多行分支使用 `state.src.slice(start + 2, a + line.lastIndexOf('$$'))` 截取区间：`a` 是闭合行行首的字节偏移，`line.lastIndexOf('$$')` 是闭合标记在该行的位置，两者相加正好落在闭合 `$$` 的开头，`slice` 得到的正文不包含定界符。中间多行保留原始换行，KaTeX 对换行敏感的环境（如矩阵）因此不会丢失结构。
 
 ## 三、引用回填与顶层分块
 
-这一节把原先 C++ `md_html_cites` 的替换算法平移到 JS。关键点三个：
+这一节把原先 C++ `md_html_cites` 的替换算法移到 JS。关键有三点：
 
-1. 只处理属于本篇、且 `fromNote` 匹配的引用（散文传 `-1`，note 正文传该 note 的下标）。解析器本来就没有把行内代码或围栏里的 `[[…]]` 记进 `cites`，所以这里只按表替换，代码示例里的记号天然原样保留。
-2. 一行有多个引用时按列号从右往左替换。先按原列号试，对不上时退回到当前片段里最后一个匹配（`lim` 限制不越过右边已替换的位置），整行全部找齐才落笔；任何一处找不到就放弃这一行，宁可不链也不错位。
-3. 渲染交给 `md.renderer.render` 时把 `currentSlots` 指向本次的映射表，`try/finally` 保证算完清空。
+1. 只处理属于本篇章、且 `fromNote` 匹配的引用（散文传 `-1`，note 正文传该 note 的下标）。解析器本来就没有把行内代码或围栏中的 `[[…]]` 记入 `cites`，因此这里只按表替换，代码示例中的记号会自然保留原样。
+2. 一行包含多个引用时，按列号从右往左替换。先尝试原列号，对不上时退回到当前片段中最后一个匹配的位置（`lim` 限制不越过右侧已经替换的位置），整行全部找到后才写入；任何一处找不到就放弃这一行，宁可少一个链接也不错位。
+3. 交给 `md.renderer.render` 渲染时，把 `currentSlots` 指向本次的映射表，并用 `try/finally` 保证结束后清空。
 
-分块按 markdown-it token 流里 `level === 0` 且非 `_close`、非 `inline` 的 token 切开：这样段落、标题、列表、表格、引用块、围栏各自成组（列表整组算一个单位，不会把列表项拆散），组的第一行源行号就是 `firstLine + group[0].map[0]`。React 组件拿这组 HTML 包上 `<div id="p-行号">` 的壳，视图规则对散文的展开/摘要/收起就能按段独立生效。
+分块依据 markdown-it token 流中 `level === 0`、非 `_close`、非 `inline` 的 token 进行切分：这样段落、标题、列表、表格、引用块、围栏各自成组（列表整组算一个单位，不会拆散列表项），组的第一行源行号是 `firstLine + group[0].map[0]`。React 组件把这组 HTML 包在 `<div id="p-行号">` 的壳中，视图规则对散文的展开、摘要、收起就能按段独立生效。
 
 << 引用回填与分块 >>= @
 	const textEncoder = new TextEncoder()
@@ -395,9 +395,9 @@ KaTeX 用 `output: 'html'` 加 `katex-slim.css`（woff2 字体内嵌）：版式
 	}
 ~@
 
-`replaceCites` 逐行 `row` 用 `cites[id]` 取记录，所以要求 `cites` 数组的下标等于 `c.id`——载荷里 `cites` 正是按 `0..N-1` 顺序写出的，`id` 就是下标，两者恒等。
+`replaceCites` 逐行使用 `row` 并通过 `cites[id]` 取记录，因此要求 `cites` 数组的下标等于 `c.id`——载荷中的 `cites` 正是按 `0..N-1` 顺序写出的，`id` 就是下标，两者一致。
 
-另外注意回退查找时的 `while (p >= 0)`：JS 的 `String.prototype.indexOf` 找不到时返回 `-1`，循环终止条件与 `p + c.token.length > back` 边界一起写在 `break` 里，避免 `p` 停在 `-1` 再 `+1` 变成 `0` 死循环。上面代码里 `p = work.indexOf(...)` 后若 `p < 0` 立即 `break`，因此每轮 `p` 都严格前进。
+另外，回退查找时要注意 `while (p >= 0)`：JS 的 `String.prototype.indexOf` 找不到时返回 `-1`，循环终止条件与 `p + c.token.length > back` 边界一起写在 `break` 中，避免 `p` 停在 `-1` 再加一变成 `0` 后陷入死循环。上面代码中 `p = work.indexOf(...)` 后若 `p < 0` 会立即 `break`，因此每轮 `p` 都严格前进。
 
 file<js> markdown @
 	<< 高亮工具 >>

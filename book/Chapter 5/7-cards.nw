@@ -1,6 +1,6 @@
 # 卡片与视图单元
 
-这一篇 tangle 出 `tangle/app/cards.jsx`：所有场景共用的富文本容器、代码体、实现卡、知识卡、接线卡、散文段组件与任务面板。把卡片单独放在基础模块里，是为了让阅读场景、图谱详情预览和索引页复用同一份渲染逻辑，而不是三处各写一遍再慢慢走样。
+这一篇生成 `tangle/app/cards.jsx`：所有场景共用的富文本容器、代码体、实现卡、知识卡、接线卡、散文段组件与任务面板。把卡片单独放在基础模块中，是为了让阅读场景、图谱详情预览和索引页复用同一份渲染逻辑，而不是三处各写一遍并逐渐走样。
 
 [[ 卡片状态分层 ]]<decision> @
 area 阅读器;
@@ -10,11 +10,11 @@ status 已接入;
 
 ## 一、富文本容器与点阵图
 
-Markdown 渲染出的 HTML 交给 `dangerouslySetInnerHTML`，但 `dot` 围栏只占了一个 `<div class="dot-slot" data-src="…">` 空槽位。`RichHtml` 在每次 `html` 更新后用 `useLayoutEffect` 找出这些槽位 DOM 节点，用 `createPortal` 把真正的 `<DotGraph>` 组件挂进去。
+Markdown 渲染出的 HTML 交给 `dangerouslySetInnerHTML`，但 `dot` 围栏只占一个 `<div class="dot-slot" data-src="…">` 空槽位。`RichHtml` 在每次 `html` 更新后用 `useLayoutEffect` 找出这些槽位 DOM 节点，并用 `createPortal` 把真正的 `<DotGraph>` 组件挂载进去。
 
-`DotGraph` 第一次挂载时才调用 `Graphviz.load()`（模块级缓存同一个 Promise，全书所有图只初始化一次 WASM）。画出的 SVG 剥掉 XML 声明后给 `id="`、`url(#` 与 `href="#` 统一加 `g<n>_` 前缀——同页多张图之间箭头与渐变引用互不串线。加载中与布局失败时都显示 DOT 源码块，读者永远能看到原内容。
+`DotGraph` 第一次挂载时才调用 `Graphviz.load()`（模块级缓存同一个 Promise，全书的所有图只初始化一次 WASM）。绘制出的 SVG 去掉 XML 声明后，为 `id="`、`url(#` 和 `href="#` 统一添加 `g<n>_` 前缀，使同一页上的多张图之间箭头与渐变引用互不干扰。加载中或布局失败时显示 DOT 源码块，读者始终能看到原始内容。
 
-点击富文本里的 `a.kref`（引用链接）时在容器上做事件委托：`preventDefault` 后改 `location.hash` 走应用路由；若目标 hash 与当前完全相同（例如重复点同一个引用）手动派发一次 `hashchange`，让定位逻辑仍有机会响应。
+点击富文本中的 `a.kref`（引用链接）时，在容器上做事件委托：调用 `preventDefault` 后修改 `location.hash`，走应用路由；如果目标 hash 与当前完全相同（例如重复点击同一个引用），则手动派发一次 `hashchange`，让定位逻辑仍能响应。
 
 << 富文本容器 >>= @
 	import React, { createContext, useContext, useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
@@ -93,15 +93,15 @@ Markdown 渲染出的 HTML 交给 `dangerouslySetInnerHTML`，但 `dot` 围栏�
 	}
 ~@
 
-`createPortal(children, container, key)` 的第三个参数才是 portal 的 key：写上它能让槽位增减时旧 portal 干净卸载，不在已脱离文档的节点里留 React 子树。
+`createPortal(children, container, key)` 的第三个参数才是 portal 的 key：写上它可以让槽位增减时旧 portal 正常卸载，不会在已经脱离文档的节点中留下 React 子树。
 
 ## 二、测试记录与代码行
 
-测试记录 `detail` 来自外部 TSV 文件，可能包含 `<script>` 之类的字符。这里只用 React 文本子节点渲染（`{r.detail}`），React 自动转义；绝不用 `dangerouslySetInnerHTML` 渲染任何记录字段。
+测试记录 `detail` 来自外部 TSV 文件，可能包含 `<script>` 等字符。这里只用 React 文本子节点渲染（`{r.detail}`），由 React 自动转义；任何记录字段都不使用 `dangerouslySetInnerHTML` 渲染。
 
-状态色由 `data-state` 属性承载（与 CSS 选择器 `[data-state=fail]` 等配合）：本版通过是 `pass`，本版失败是 `fail`/`error`/`skip`，非本版或版本未核对一律 `unknown`。标签文字明确写「本版」「版本未核对」或「版本不符 · 已过期」，不让读者把过期结果误当本版结果。
+状态颜色由 `data-state` 属性表示（配合 CSS 选择器 `[data-state=fail]` 等）：本版通过为 `pass`，本版失败为 `fail`/`error`/`skip`，非本版或版本未核对一律为 `unknown`。标签文字明确写为「本版」「版本未核对」或「版本不符 · 已过期」，避免读者把过期结果误认为本版结果。
 
-`CodeBody` 逐行渲染：普通行把 `highlightLines` 算好的 HTML 放进单元格，实例行单独渲染成指向目标块的 `<a class="inst">` 链接。带 `traceLine`（从「源码」场景点某行来源跳回时带上 `?line=`）时，对应行加 `traced` 底色并滚到正中，上方一条 `.trace` 条写清原稿文件与行号。`shown` 切片包在 `useMemo` 里，引用稳定，不会每次渲染都让高亮缓存失效。
+`CodeBody` 逐行渲染：普通行把 `highlightLines` 计算出的 HTML 放进单元格，实例行单独渲染为指向目标块的 `<a class="inst">` 链接。带有 `traceLine`（从「源码」场景点击某行来源跳回时带上 `?line=`）时，对应行加上 `traced` 底色并滚动到正中，上方一条 `.trace` 条说明原稿文件与行号。`shown` 切片放在 `useMemo` 中，引用保持稳定，不会在每次渲染时让高亮缓存失效。
 
 << 测试记录与代码体 >>= @
 	export function TestRecords({ records, emptyText = '测试 · 未提供记录' }) {
@@ -170,11 +170,11 @@ Markdown 渲染出的 HTML 交给 `dangerouslySetInnerHTML`，但 `dot` 围栏�
 
 ## 三、实现卡与接线卡
 
-`ChunkCard` 外壳 `<figure className="chunk-card" id="c-<全局下标>">`：外层卡片永远在 DOM 里，哪怕内部代码折起，`App` 按 `getElementById` 找锚点时总能找到它，随后 `reveal` effect 再把内部展开。头部是一行：序号、`<< 名字 >>` 链接、TODO 标记、落地产物 chips，以及右侧三个小控件（折叠开关、图谱跳转 SVG、书签开关）。
+`ChunkCard` 外壳为 `<figure className="chunk-card" id="c-<全局下标>">`：即使内部代码折叠，外层卡片也始终在 DOM 中，`App` 通过 `getElementById` 查找锚点时总能找到它，随后由 `reveal` effect 展开内部。标题行包含序号、`<< 名字 >>` 链接、TODO 标记、产物标签，以及右侧三个小控件（折叠开关、图谱跳转 SVG、书签开关）。
 
-代码超过 44 行且未点「展开全部」时先露 34 行，底部放一条整宽按钮标明总行数。底部的关联与引用收在一个克制的页脚里：被哪些知识块解释用链接直列，正文提及折进 `<details>`，测试记录只在该块确实有记录时显示。
+代码超过 44 行且未点击「展开全部」时先显示 34 行，底部放一个整宽按钮标明总行数。底部的关联与引用集中在一个简洁的页脚中：解释该块的知识块直接列出链接，正文提及折叠进 `<details>`，测试记录仅在该块确实有记录时显示。
 
-`WireCard`（接线块）默认收成一行摘要，不再让浅蓝大色块横占首屏：左边一句「接线」标签加原文首行（例如 `file<c> weave`），右边展开按钮。展开后逐行显示原文，行内的 `<< 名字 >>` 按编译器给出的 `insts`（含原行号与解析目标）换成可点链接。
+`WireCard`（接线块）默认收成一行摘要，不再让浅蓝大色块占据首屏：左边显示「接线」标签与原文首行（例如 `file<c> weave`），右边是展开按钮。展开后逐行显示原文，行内的 `<< 名字 >>` 根据编译器提供的 `insts`（包含原行号与解析目标）转换为可点击链接。
 
 << 实现与接线卡片 >>= @
 	export function ChunkCard({ ctx, c, seq = 0, mode = '', traceLine = 0, defaultOpen = true }) {
@@ -314,15 +314,15 @@ Markdown 渲染出的 HTML 交给 `dangerouslySetInnerHTML`，但 `dot` 围栏�
 	}
 ~@
 
-`ChunkCard` 的 `useEffect` 监听 `ctx.reveal`：跳转信号每次都带新的 `ts` 时间戳，即使连续两次跳同一个目标，信号引用也会变，effect 必触发一次展开。
+`ChunkCard` 的 `useEffect` 监听 `ctx.reveal`：每次跳转信号都带有新的 `ts` 时间戳，即使连续两次跳转到同一目标，信号引用也会改变，effect 必然触发一次展开。
 
 ## 四、知识卡与散文片
 
-知识卡头部是类型小徽章、标题与可选的全名/`^id` 标签，右上放与实现卡一致的小图标按钮；下面一行是字段 chips（`label · value`）。正文用 `parseProseUnits` 分块交给 `parseProseUnits` 内部的 markdown-it 渲染，因此 note 里的表格、列表、公式和代码围栏与散文页享受同一套排版，note 内的 `[[引用]]` 也按 note 自己的 `fromNote` 精确回填。
+知识卡头部是类型徽章、标题与可选的名称/`^id` 标签，右上角放置与实现卡一致的小图标按钮；下面一行是字段标签（`label · value`）。正文通过 `parseProseUnits` 分块，再交给 `parseProseUnits` 内部的 markdown-it 渲染，因此 note 中的表格、列表、公式和代码围栏与散文页使用同一套排版，note 内的 `[[引用]]` 也按该 note 的 `fromNote` 精确回填。
 
-显式关系用 `.rel-pill` 小胶囊列出，关系标签放在 `<em>` 里（「取代」「验证」等作者声明的词），目标链接指向另一张知识卡或实现卡。反查列表折在 `<details className="backlinks">` 里，点击某条反查跳回引用它的原句位置（`ref-<cites 下标>`）。
+显式关系用 `.rel-pill` 小标签列出，关系标签放在 `<em>` 中（如「取代」「验证」等作者声明的词），目标链接指向另一张知识卡或实现卡。反查列表折叠在 `<details className="backlinks">` 中，点击某条反查会跳回引用它的原句位置（`ref-<cites 下标>`）。
 
-`ProseUnit` 对应散文段切出来的一个顶层块（标题、段落、列表、表格、围栏等），外层固定挂 `id="p-<源行号>"` 锚点。**标题块（`u.heading`）永远保持完整显示**，不随散文视图折叠。普通段落默认展开时**不挂任何按钮**；只有当视图规则把散文调成 `summary` 或 `fold` 时才出现摘要态：浅墨色衬线摘要文字紧接一个行内小 `chevronDown` 胶囊按钮（不用灰底气泡盒），点开后恢复完整 `<RichHtml>` 并在段落右下方放一枚带细边框的 `chevronUp` 收起小方钮回到视图摘要。
+`ProseUnit` 对应散文切出的一个顶层块（标题、段落、列表、表格、围栏等），外层固定挂 `id="p-<源行号>"` 锚点。标题块（`u.heading`）始终完整显示，不随散文视图折叠。普通段落默认展开时不挂任何按钮；只有当视图规则把散文设为 `summary` 或 `fold` 时才出现摘要态：浅墨色衬线摘要文字后接一个行内 `chevronDown` 小按钮（不使用灰底气泡盒），点开后恢复完整的 `<RichHtml>`，并在段落右下方放置一个带细边框的 `chevronUp` 收起按钮，回到视图摘要。
 
 << 知识卡与散文片 >>= @
 	export function NoteCard({ ctx, n, mode = '' }) {
@@ -464,9 +464,9 @@ Markdown 渲染出的 HTML 交给 `dangerouslySetInnerHTML`，但 `dot` 围栏�
 
 ## 五、任务面板
 
-`view` 里标了 `index` 的知识类型（以及未声明视图时正文中带 `- [ ]` 清单的类型）有自己的索引页。任务面板只做三件事：字段筛选、「只看未完成」筛选、把勾选项和测试状态并排展示。
+`view` 中标记了 `index` 的知识类型（以及未声明视图时正文中带 `- [ ]` 清单的类型）拥有自己的索引页。任务面板只做三件事：字段筛选、「只看未完成」筛选，以及并排展示勾选项与测试状态。
 
-「无清单」与「有清单但未勾完」要分清：用 `data-task-done` 三态表达——`"1"` 表示全部勾完，`"0"` 表示至少有一个空框，`"unknown"` 表示这条知识根本没有勾选项。「只看未完成」只保留 `data-task-done="0"` 的行（无清单行也隐藏，和旧实现一致），无清单条目不计入「未完成」条数，避免把设计说明误判成欠账。
+「无清单」与「有清单但未勾完」需要区分：用 `data-task-done` 三态表达——`"1"` 表示全部勾完，`"0"` 表示至少有一个空框，`"unknown"` 表示这条知识没有勾选项。「只看未完成」只保留 `data-task-done="0"` 的行（无清单行也隐藏，与旧实现一致），无清单条目不计入「未完成」数量，避免把设计说明误判为未完成工作。
 
 << 任务面板 >>= @
 	const CHECK_RE = /^\s*[-*] \[([ xX])\]\s*(.*)$/
@@ -559,7 +559,7 @@ Markdown 渲染出的 HTML 交给 `dangerouslySetInnerHTML`，但 `dot` 围栏�
 	}
 ~@
 
-`rows` 在每次渲染时按当前筛选条件计算一次，几十条知识数据量下直接得结果，不必在筛选条件变化时手动去 `hidden` 每个 `<li>`——React 只把应该出现的节点画进 DOM，测试和屏幕阅读器都不会读到被筛掉的隐藏行。
+`rows` 在每次渲染时按当前筛选条件计算一次；几十条知识数据量下可以直接得到结果，不必在筛选条件变化时手动切换每个 `<li>` 的 `hidden` 属性——React 只把应出现的节点绘制到 DOM 中，测试和屏幕阅读器都不会读到被筛掉的隐藏行。
 
 << 就地查看浮层 >>= @
 	export function PeekBox({ ctx, citeId }) {
