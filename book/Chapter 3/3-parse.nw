@@ -140,6 +140,11 @@ file<cpp> parse @
 
 所以先把行首的 `a::` 全读出来，再看剩下的是不是空或实例行。剩下的不是，就退回当普通内容。
 
+**段名不限于西文。** 早先这里只认 `[A-Za-z0-9_-.]`，于是 `!! 渲染::` 会报"写法不对"，
+而 Python 版的 `\w` 认中文——两个实现就此分叉。现在按字节判：UTF-8 里每个多字节字符的
+每一字节都 ≥ 0x80，逐字节放行就等于"什么字都能当段名"。这里只做分段、不做校验，
+合法性交给 UTF-8 本身。
+
 << 命名空间前缀 >>= @
 	// 从 t 的行首读 "a::b::"。读到哪算哪，剩下的是 rest。
 	// 返回 true 表示至少读到了完整的一段。
@@ -149,7 +154,8 @@ file<cpp> parse @
 			size_t j = i;
 			while (j < t.size()) {
 				char c = t[j];
-				if (isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == '.') ++j;
+				unsigned char u = static_cast<unsigned char>(c);
+				if (isalnum(u) || c == '_' || c == '-' || c == '.' || u >= 0x80) ++j;
 				else break;
 			}
 			if (j == i) { rest = t.substr(i); return !segs.empty(); }
@@ -707,9 +713,17 @@ chunk 体不剥注释（块内是代码），只有围栏例外。
 
 ## 十一、剥缩进
 
-最小公共缩进：代码行与字面行按行首空白算，实例行按自己的缩进算。三者一起找出最小值，然后一起剥。
+剥的是**公共前缀**，不是"最短缩进"。
 
-实例行必须参与计算：一个体如果只由实例组成，不参与就永远剥不掉外层排版缩进，产物里会多一层 tab。
+区别只在一种情形上显形：两行在同一个位置，一个是 tab、一个是空格。按最短长度剥（两者
+都只算一个字符）会把其中一行切进空白中间——剥完两行"看起来一样深、实际不一样宽"，
+产物里就是这个坑。取公共前缀则要么整段剥掉、要么一格不剥，永远不会切坏。
+
+`\t` 与 ` ` 因此不再等价：它们不再是"都算一个字符、可以互换"，而是"必须逐字相同才算
+公共"。体里要统一用哪一种由作者定，混着写只会让这一块少剥一层，不会错位。
+
+实例行必须参与计算：一个体如果只由实例组成，不参与就永远剥不掉外层排版缩进，产物里
+会多一层 tab。
 
 << 剥缩进 >>= @
 	void dedent(Chunk& c) {
@@ -717,23 +731,36 @@ chunk 体不剥注释（块内是代码），只有围栏例外。
 		while (!ls.empty() && ls.front().kind == Line::Code && is_blank(ls.front().text)) ls.erase(ls.begin());
 		while (!ls.empty() && ls.back().kind == Line::Code && is_blank(ls.back().text)) ls.pop_back();
 
-		int m = -1;
+		// 逐行取行首空白，求公共前缀。
+		auto lead = [](const Line& ln) -> string {
+			if (ln.kind == Line::Inst) return ln.indent;
+			if (is_blank(ln.text)) return string();
+			return ln.text.substr(0, leading_ws(ln.text));
+		};
+		string common;
+		bool seen = false;
 		for (const auto& ln : ls) {
-			int w = (ln.kind == Line::Inst) ? static_cast<int>(ln.indent.size())
-			                                : (is_blank(ln.text) ? -1 : leading_ws(ln.text));
-			if (w < 0) continue;
-			if (m < 0 || w < m) m = w;
+			if (ln.kind != Line::Inst && is_blank(ln.text)) continue;
+			string w = lead(ln);
+			if (!seen) {
+				common = w;
+				seen = true;
+				continue;
+			}
+			size_t n = 0;
+			while (n < common.size() && n < w.size() && common[n] == w[n]) ++n;
+			common.resize(n);
 		}
-		if (m <= 0) {
+		if (!seen || common.empty()) {
 			for (auto& ln : ls) if (ln.kind == Line::Code) ln.text = rtrim(ln.text);
 			return;
 		}
 		for (auto& ln : ls) {
 			if (ln.kind == Line::Inst) {
-				ln.indent = static_cast<int>(ln.indent.size()) >= m ? ln.indent.substr(m) : "";
+				ln.indent = ln.indent.size() >= common.size() ? ln.indent.substr(common.size()) : "";
 				continue;
 			}
-			ln.text = static_cast<int>(ln.text.size()) >= m ? rtrim(ln.text.substr(m)) : "";
+			ln.text = ln.text.size() >= common.size() ? rtrim(ln.text.substr(common.size())) : "";
 		}
 	}
 ~@

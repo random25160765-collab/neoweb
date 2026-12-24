@@ -43,7 +43,8 @@ file<cpp> util @
 
 ## 四、前缀与空白
 
-`leading_ws` 数的是字符，不是视觉列。对 C/C++ 没差别，对 Python 有：混用 tab 和空格时剥缩进会错位。这个代价写在语法篇里，体里请统一。
+`leading_ws` 数的是字符，不是视觉列。剥缩进时按**公共前缀**剥（见语法篇"剥缩进"），
+所以 tab 与空格不会被切进字符中间；但两者也不可互换——混着写的那一块只会少剥一层。
 
 << 前缀与空白 >>= @
 	bool has_prefix(const string& s, const string& p) {

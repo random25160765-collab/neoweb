@@ -701,22 +701,34 @@ class Parser:
             lines.pop(0)
         while lines and lines[-1].kind == "code" and not lines[-1].text.strip():
             lines.pop()
-        # 最小公共缩进：code/lit/inst 行都参与（inst 按行首缩进算）
-        m = -1
-        for ln in lines:
+        # 剥的是**公共前缀**，不是"最短缩进"：两行在同一位置一个是 tab 一个是空格时，
+        # 按最短长度剥会把其中一行切进空白中间（切完"看着一样深、实际不一样宽"）。
+        # 取公共前缀则要么整段剥掉、要么一格不剥。见 book/Chapter 3/3-parse.nw。
+        def lead(ln):
             if ln.kind == "inst":
-                w = len(ln.indent)
-            else:
-                if not ln.text.strip():
-                    continue
-                w = leading_ws(ln.text)
-            if m < 0 or w < m:
-                m = w
-        if m <= 0:
+                return ln.indent
+            if not ln.text.strip():
+                return ""
+            return ln.text[: leading_ws(ln.text)]
+
+        common = None
+        for ln in lines:
+            if ln.kind != "inst" and not ln.text.strip():
+                continue
+            w = lead(ln)
+            if common is None:
+                common = w
+                continue
+            n = 0
+            while n < len(common) and n < len(w) and common[n] == w[n]:
+                n += 1
+            common = common[:n]
+        if not common:
             for ln in lines:
                 if ln.kind in ("code", "lit"):
                     ln.text = ln.text.rstrip()
             return
+        m = len(common)
         for ln in lines:
             if ln.kind == "inst":
                 ln.indent = ln.indent[m:] if len(ln.indent) >= m else ""
