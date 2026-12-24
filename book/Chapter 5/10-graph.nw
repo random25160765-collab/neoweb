@@ -12,7 +12,7 @@
 - `rel`：作者在源里显式写下的关系（实线，标签取 `relationTypes` 里作者声明的词）；
 - `cite`：一张知识卡的正文引用了另一张知识卡或实现块（虚线，标签「提及/引用」）。散文正文里的引用没有单一源节点（`fromNote` 为 `-1`），不画成假连线，改在下方详情区按条列出「哪一篇第几行提到它」，点击直达原句。
 
-三栏布局与曲线连接：左栏「来自」是被选中节点的入边邻居，中栏是深靛蓝实底的当前节点卡，右栏「指向」是出边邻居。曲线不用力导向模拟——三栏固定网格 + 三次贝塞尔曲线在文学化知识图里更好读：位置稳定、不抖动、谁连向谁一眼可追。坐标在 `useLayoutEffect` 里从卡片 `getBoundingClientRect()` 量出来，减去看板左上偏移得到 SVG 坐标；`ResizeObserver` 监听看板尺寸变化时重算，窄屏换行也不会断线。
+读图时先看中间的定义，左边是它的来处，右边是它的去向。标题行和节点区共用三列网格。每个邻居的连线画在一个 SVG 里，宽度取相邻两列间距，高度取它与本列中线的距离。正中的邻居与中心卡在同一行，单独画水平线。节点高度、间距和线长取自同一组 CSS 变量，调节行距时不用再修改绘图代码。
 
 下方详情区直接复用 `<NoteCard>` 或 `<ChunkCard>`（`mode="show"` 展开），图谱里看到的代码同样有 highlight.js 颜色和实例链接，不再是单色纯文本块。
 
@@ -66,11 +66,7 @@
 	  const [filter, setFilter] = useState('all')
 	  const [nsQ, setNsQ] = useState('')
 	  const [nsOpenMap, setNsOpenMap] = useState({})
-	  const boardRef = useRef(null)
-	  const leftRef = useRef(null)
-	  const centerRef = useRef(null)
-	  const rightRef = useRef(null)
-	  const [paths, setPaths] = useState([])
+	  const wrapRef = useRef(null)
 
 	  const edges = useMemo(() => graph.rawEdges.filter(e => {
 	    if (filter === 'code') return e.kind === 'inst'
@@ -116,43 +112,12 @@
 	    return { ins: conv(inMap), outs: conv(outMap) }
 	  }, [edges, selKey, graph])
 
-	  const layoutKey = selKey + '|' + filter + '|' + ins.map(i => i.node.key).join(',') + '|' + outs.map(i => i.node.key).join(',')
-
-	  useLayoutEffect(() => {
-	    let alive = true
-	    const compute = () => {
-	      const board = boardRef.current
-	      const center = centerRef.current
-	      if (!board || !center || !alive) return
-	      const b = board.getBoundingClientRect()
-	      const c = center.getBoundingClientRect()
-	      if (!b.width || !b.height) return
-	      const next = []
-	      const link = (colEl, isLeft) => {
-	        if (!colEl) return
-	        for (const el of colEl.querySelectorAll('.map-node')) {
-	          const r = el.getBoundingClientRect()
-	          const x1 = isLeft ? r.right - b.left : c.right - b.left
-	          const y1 = isLeft ? r.top + r.height / 2 - b.top : c.top + c.height / 2 - b.top
-	          const x2 = isLeft ? c.left - b.left : r.left - b.left
-	          const y2 = isLeft ? c.top + c.height / 2 - b.top : r.top + r.height / 2 - b.top
-	          const mx = (x1 + x2) / 2
-	          next.push({
-	            d: `M${x1.toFixed(1)} ${y1.toFixed(1)}C${mx.toFixed(1)} ${y1.toFixed(1)},${mx.toFixed(1)} ${y2.toFixed(1)},${x2.toFixed(1)} ${y2.toFixed(1)}`,
-	            dashed: el.dataset.dashed === '1',
-	          })
-	        }
-	      }
-	      link(leftRef.current, true)
-	      link(rightRef.current, false)
-	      setPaths(next)
-	    }
-	    compute()
-	    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(compute) : null
-	    if (ro && boardRef.current) ro.observe(boardRef.current)
-	    addEventListener('resize', compute)
-	    return () => { alive = false; if (ro) ro.disconnect(); removeEventListener('resize', compute) }
-	  }, [layoutKey])
+	  useEffect(() => {
+	    const box = wrapRef.current
+	    if (!box) return
+	    box.scrollTop = innerWidth <= 680 ? 0 : (box.scrollHeight - box.clientHeight) / 2
+	    box.scrollLeft = (box.scrollWidth - box.clientWidth) / 2
+	  }, [selKey, filter])
 
 	  if (!selNode) return <main className="page-wrap"><h1>这里还没有节点</h1></main>
 
@@ -160,21 +125,47 @@
 	  const detailHref = selNode.essaySlug ? nav.read(selNode.essaySlug, detailId) : nav.read()
 	  const cites = selNode.kind === 'note' ? (ctx.model.citesNote.get(selNode.id) || []) : (ctx.model.citesChunk.get(selNode.id) || [])
 	  const proseCites = cites.filter(ct => ct.fromNote < 0)
-  return (
-    <div className="graph-layout">
-      <aside className="graph-side" aria-label="命名空间导航">
-        <div className="src-filter">
-          <div className="ns-filter-row">
-            <input type="search" placeholder="筛选命名空间或块" aria-label="筛选命名空间或块" value={nsQ} onChange={e => setNsQ(e.target.value)}/>
-            <button type="button" className="icon-btn" aria-label="全部展开" title="全部展开" onClick={() => setNsOpenMap(nsOpenState(data, true))}><Icon name="chevronsDown" size={16}/></button>
-            <button type="button" className="icon-btn" aria-label="全部收起" title="全部收起" onClick={() => setNsOpenMap(nsOpenState(data, false))}><Icon name="chevronsUp" size={16}/></button>
-          </div>
-        </div>
-        <NsTreePanel ctx={ctx} selectedKey={selKey} q={nsQ} openMap={nsOpenMap} setOpenMap={setNsOpenMap}/>
-      </aside>
-      <main className="graph-main">
-        <div className="graph-top">
-          <div><h1>结构</h1><p className="lead">代码依赖、知识关系与正文提及在同一张结构图里；左栏命名空间树用来挑节点。</p></div>
+
+	  const renderCol = (list, cls, emptyText) => {
+	    const mid = (list.length - 1) / 2
+	    return (
+	      <div className={'map-col ' + cls}>
+	        {list.length === 0 && <span className="map-empty">{emptyText}</span>}
+	        {list.map((it, i) => {
+	          const delta = Math.abs(mid - i)
+	          const st = { '--distance': delta }
+	          return (
+	            <a key={it.node.key} className="map-node" data-node-key={it.node.key} data-dashed={it.dashed ? '1' : '0'} title={it.node.title} href={nav.graph(it.node.key)}>
+	              <svg className={'map-link-svg' + (i>mid ? ' lower' : '') + (i===mid ? ' flat' : '')} viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true" style={st}>
+	                <path vectorEffect="non-scaling-stroke" fill="none" className={'map-edge' + (it.dashed ? ' dashed' : '')}
+	                      d={i === mid ? 'M0 50H100' : 'M0 0 C53 0 47 100 100 100'}/>
+	              </svg>
+	              <small>{it.labels.join(' · ')}</small><span>{it.node.title}</span>
+	            </a>
+	          )
+        })}
+	      </div>
+	    )
+	  }
+
+	  return (
+	    <div className="graph-layout">
+	      <aside className="graph-side" aria-label="命名空间导航">
+	        <div className="src-filter">
+	          <div className="src-filter-head">
+	            <h2>命名空间</h2>
+	            <div className="ns-filter-row">
+	              <button type="button" className="icon-btn" aria-label="全部展开" title="全部展开" onClick={() => setNsOpenMap(nsOpenState(data, true))}><Icon name="chevronsDown" size={16}/></button>
+	              <button type="button" className="icon-btn" aria-label="全部收起" title="全部收起" onClick={() => setNsOpenMap(nsOpenState(data, false))}><Icon name="chevronsUp" size={16}/></button>
+	            </div>
+	          </div>
+	          <input type="search" placeholder="筛选命名空间或块" aria-label="筛选命名空间或块" value={nsQ} onChange={e => setNsQ(e.target.value)}/>
+	        </div>
+	        <NsTreePanel ctx={ctx} selectedKey={selKey} q={nsQ} openMap={nsOpenMap} setOpenMap={setNsOpenMap}/>
+	      </aside>
+	      <main className="graph-main">
+	        <div className="graph-top">
+	          <h1>结构图谱</h1>
 	          <label className="graph-filter-label">关系筛选
 	            <select className="graph-filter" aria-label="图谱筛选" value={filter} onChange={e => setFilter(e.target.value)}>
 	              <option value="all">全部关系</option>
@@ -185,37 +176,22 @@
 	          </label>
 	        </div>
 
-	        <div className="map-col-labels" aria-hidden="true"><span>来自 · {ins.length}</span><span>当前定义</span><span>指向 · {outs.length}</span></div>
-	        <div className="map-board" ref={boardRef}>
-	          <svg className="map-svg" aria-hidden="true">
-	            {paths.map((p, i) => <path key={i} d={p.d} className={'map-edge' + (p.dashed ? ' dashed' : '')} strokeDasharray={p.dashed ? '4 4' : undefined}/>)}
-	          </svg>
-	          <div className="map-col inputs" ref={leftRef}>
-	            {ins.length === 0 && <span className="map-empty">无直接来源</span>}
-	            {ins.map(it => (
-	              <a key={it.node.key} className="map-node" data-node-key={it.node.key} data-dashed={it.dashed ? '1' : '0'} href={nav.graph(it.node.key)}>
-	                <small>{it.labels.join(' · ')}</small><span>{it.node.title}</span>
+	        <div className="map-topbar">
+	          <div className="map-legend"><span><i className="lg-solid"/>实例化与关系</span><span><i className="lg-dash"/>提及/引用</span></div>
+	          <a className="map-read-link" href={detailHref}>阅读原文 ↗</a>
+	        </div>
+	        <div className="map-board" ref={wrapRef}>
+	          <div className="map-col-labels" aria-hidden="true"><span>来自 · {ins.length}</span><span>当前定义</span><span>指向 · {outs.length}</span></div>
+	          <div className="map-nodes">
+	            {renderCol(ins, 'inputs', '无直接来源')}
+	            <div className="map-col focus">
+	              <a className="map-node map-center" data-node-key={selKey} title={selNode.title} href={detailHref}>
+	                <small>{selNode.sub}</small><span>{selNode.title}</span>
 	              </a>
-	            ))}
-	          </div>
-	          <div className="map-col focus">
-	            <div className="map-node map-center" ref={centerRef} data-node-key={selKey}>
-	              <small>{selNode.sub}</small><span>{selNode.title}</span>
 	            </div>
-	          </div>
-	          <div className="map-col outputs" ref={rightRef}>
-	            {outs.length === 0 && <span className="map-empty">无直接指向</span>}
-	            {outs.map(it => (
-	              <a key={it.node.key} className="map-node" data-node-key={it.node.key} data-dashed={it.dashed ? '1' : '0'} href={nav.graph(it.node.key)}>
-	                <small>{it.labels.join(' · ')}</small><span>{it.node.title}</span>
-	              </a>
-	            ))}
+	            {renderCol(outs, 'outputs', '无直接指向')}
 	          </div>
 	        </div>
-
-        <div className="graph-links">
-          <a className="primary-link" href={detailHref}>阅读原文位置 →</a>
-        </div>
 
 	        <div className="graph-detail">
 	          {selNode.kind === 'note'
@@ -239,9 +215,7 @@
 	}
 ~@
 
-`layoutKey` 里把左/右栏所有节点 key 串进去，邻居集合一变就重新测量位置；而 SVG 本身 `position: absolute` 悬浮在看板上，不参与布局高度计算，所以 `setPaths` 更新 SVG 路径不会触发 `ResizeObserver` 死循环。
-
-图例约定与 Linear Atlas 类似但更简：虚线表示正文提及（弱引用，知识之间"提到过"），实线表示代码实例化或作者显式声明的关系。图例文字直接写进筛选下拉里（「只看代码依赖」「只看知识与引用」），比再摆一排小色点更省视觉噪音。
+图例约定：虚线表示正文提及（弱引用，知识之间"提到过"），实线表示代码实例化或作者显式声明的关系。看板上方左侧直接画出实线/虚线小样例（`lg-solid`/`lg-dash`），筛选下拉保留「全部关系 / 只看知识与引用 / 只看代码依赖」（有复核关系时再加一项）；看板下方直接放当前节点的完整 `<NoteCard>` 或 `<ChunkCard>`。
 
 ## 二、搜索弹窗
 

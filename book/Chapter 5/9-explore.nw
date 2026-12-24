@@ -125,6 +125,7 @@
 	  const viewTree = useMemo(() => filterFileTree(fileTree, q), [fileTree, q])
 
 	  useEffect(() => {
+	    if (!lineParam) window.scrollTo(0, 0)
 	    if (lineParam > 0) {
 	      const row = document.getElementById('L' + lineParam)
 	      if (row) row.scrollIntoView({ block: 'center' })
@@ -170,7 +171,7 @@
 	      </aside>
 	      <main className="src-pane">
 	        <div className="source-top">
-	          <div><h1>{sel.name}</h1><small>{sel.lines.length} 行 · 点任意行查看来源，行右侧「块名 · 源行」可跳回正稿</small></div>
+	          <div><h1>{sel.name}</h1><small>{sel.lines.length} 行 · 选择一行，沿块名返回原稿</small></div>
 	          <button type="button" className="copy-btn icon-btn boxed" aria-label={copied ? '已复制' : '复制文件'} title={copied ? '已复制' : '复制文件'} onClick={doCopy}><Icon name={copied ? 'check' : 'copy'} size={16}/></button>
 	        </div>
 	        {sel.roots.length > 0 && (
@@ -221,7 +222,7 @@
 
 面板里每个块恰好出现一次，外层 `<div className="ns-leaf">` 挂全局唯一的 `id="q-<chunkIdx>"` 与 `data-chunk` 属性；分支行是带 chevron 与文件夹图标的 `.ft-branch` 按钮，叶子点下去走 `nav.graph('c' + id)` 直接切换图谱中心节点，当前中心节点在树里高亮（`.here`）。叶子外层的 `id` 不与链接混用，保持一棵树里 id 唯一。
 
-折叠状态由 `GraphScene` 持有的 `openMap` 存 `'ns:' + full → 是否展开`（缺省展开），筛选输入框放在图谱左栏统一的吸顶 `.src-filter` 里（`nsQ` 经 `q` prop 传下），同一行右侧紧跟「全部展开」「全部收起」两个图标按钮（`nsOpenState(data, open)` 一次算出新 map，图标双箭头 `chevronsDown`/`chevronsUp`）。筛选词非空时所有命中枝强制展开（`filterNs` 纯函数返回子树或 `null`），清空后回到读者自己的折叠状态。`selectedKey` 变化时只在左栏滚动容器内调整 `scrollTop`，不让 `scrollIntoView` 把右侧正文看板也带滚。
+折叠状态由 `GraphScene` 持有的 `openMap` 存 `'ns:' + full → 是否展开`（缺省展开），筛选输入框放在图谱左栏统一的吸顶 `.src-filter` 里（`nsQ` 经 `q` prop 传下），标题行右侧放「全部展开」「全部收起」两个图标按钮（`nsOpenState(data, open)` 一次算出新 map，图标双箭头 `chevronsDown`/`chevronsUp`）。筛选词非空时所有命中枝强制展开（`filterNs` 纯函数返回子树或 `null`），清空后回到读者自己的折叠状态。`selectedKey` 变化时只在左栏滚动容器内调整 `scrollTop`，不让 `scrollIntoView` 把右侧正文看板也带滚。
 
 << 命名空间面板 >>= @
 	function buildNsTree(data) {

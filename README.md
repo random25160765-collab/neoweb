@@ -40,7 +40,7 @@ make serve        # serve http://localhost:8080/ and hot-update without reload o
 
 `make` on a fresh clone is all you need. The hand-written `Makefile` at the repo root does exactly three things: find the sources, bootstrap `tangle/Makefile` with the Python port on first run, and forward every target. The real rules live in `tangle/Makefile`, which is itself a product of the book.
 
-Open `weave/index.html` directly (about 8 MB with embedded Latin and Chinese fonts, self-contained). Share just this one HTML file. It opens straight into the Reader (book outline tree in the left sidebar). Alongside it are Docs (project knowledge indexes such as decisions and checklists, plus your bookmarks), Source (file tree and line provenance), and Structure (relation map with namespace tree sidebar). Full-text search (`Ctrl K`) and view presets all work offline.
+Open `weave/index.html` directly (about 10 MB with embedded Latin and Chinese fonts, self-contained). Share just this one HTML file. It opens straight into the Reader (book outline tree in the left sidebar). Alongside it are Docs (project knowledge indexes such as decisions and checklists, plus your bookmarks), Source (file tree and line provenance), and Structure (relation map with namespace tree sidebar). Full-text search (`Ctrl K`) and view presets all work offline.
 
 The reader is a React app with client-side rendering, so **JavaScript must be enabled**. For plain-text review or archiving, `make md` writes the `weave-md/` mirror.
 

@@ -13,6 +13,7 @@ dir top += file<py> embed;
 
 dir app @
 	file<jsx> main;
+	file<jsx> cover;
 	file<jsx> icons;
 	file<jsx> cards;
 	file<jsx> scenes;
@@ -27,6 +28,15 @@ dir app @
 
 << 图标表 >>= @
 	const PATHS = {
+	  arrow: <path d="M4 12h16m-6-6 6 6-6 6"/>,
+	  tiles: <path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/>,
+	  list: <path d="M3 6h18M3 12h18M3 18h18"/>,
+	  weave: <g stroke="currentColor" strokeWidth="2.25" strokeLinejoin="miter" strokeLinecap="square">
+	    <path d="M2 18V5l13 14V6M9 18V5l13 14V6"/>
+	  </g>,
+	  expand: <path d="M4 9V4h5m6 0h5v5m0 6v5h-5M9 20H4v-5"/>,
+	  shrink: <path d="M9 4v5H4m16 0h-5V4M4 15h5v5m6 0v-5h5"/>,
+	  outline: <path d="M4 6h2m4 0h10M4 12h2m4 0h10M4 18h2m4 0h10"/>,
 	  library: <><path d="M3 5v14M7 4v16M11 5h9v14h-9z"/><path d="m14 5 3 14M7 4h4"/></>,
 	  book: <><path d="M4 4.5A2.5 2.5 0 0 1 6.5 2H20v18H6.5A2.5 2.5 0 0 0 4 22.5z"/><path d="M4 20V4M8 6h8"/></>,
 	  code: <><path d="m16 18 6-6-6-6M8 6l-6 6 6 6"/><path d="m14.5 4-5 16"/></>,
@@ -95,6 +105,7 @@ watch 重渲染先写临时目录再 rename 换入 `index.html`，所以浏览�
 	import '../build/web/node_modules/katex/dist/katex-slim.css'
 	import './app.css'
 	import { Icon } from './icons.jsx'
+	import { Cover } from './cover.jsx'
 	import { ReaderScene, DocsScene } from './scenes.jsx'
 	import { SourceScene, GraphScene, SearchModal } from './explore.jsx'
 	import { AppContext, PeekBox } from './cards.jsx'
@@ -109,7 +120,7 @@ watch 重渲染先写临时目录再 rename 换入 `index.html`，所以浏览�
 
 	function parseHash(raw) {
 	  const h = (raw || '').replace(/^#/, '')
-  const known = ['library', 'read', 'source', 'structure', 'graph', 'index', 'docs']
+  const known = ['cover', 'library', 'read', 'source', 'structure', 'graph', 'index', 'docs']
   if (!h.startsWith('/')) return { area: 'read', slug: '', query: new URLSearchParams() }
   const qi = h.indexOf('?')
   const pathPart = qi >= 0 ? h.slice(0, qi) : h
@@ -196,7 +207,7 @@ watch 重渲染先写临时目录再 rename 换入 `index.html`，所以浏览�
 	  const [reveal, setReveal] = useState(null)
 	  const [peek, setPeek] = useState(null)
 	  const peekSourceRef = useRef(null)
-	  const [fontSize, setFontSize] = useState(() => Number(store('nw-font')) || 17)
+	  const [fontSize, setFontSize] = useState(() => Number(store('nw-font')) || 18)
 	  const versionRef = useRef(null)
 	  const bookKey = data.title
 
@@ -248,7 +259,7 @@ watch 重渲染先写临时目录再 rename 换入 `index.html`，所以浏览�
       if (at) q.set('at', at)
       if (line) q.set('line', String(line))
       const s = q.toString()
-      return `#/read/${slug}` + (s ? '?' + s : '')
+      return '#/read/' + encodeURIComponent(slug || '') + (s ? '?' + s : '')
     },
 	    source: (file, line) => {
 	      const q = new URLSearchParams()
@@ -264,10 +275,19 @@ watch 重渲染先写临时目录再 rename 换入 `index.html`，所以浏览�
 	  const firstSlug = data.essays[0]?.slug || ''
 	  const readTarget = lastSlug && model.essaysBySlug.has(lastSlug) ? lastSlug : firstSlug
 
-	  const routeKey = [route.area, route.slug, route.query.get('at') || ''].join('|')
+	  const routeKey = [route.area, route.slug, route.query.get('at') || '', route.query.get('line') || ''].join('|')
 	  const placeRef = useRef('')
 	  useEffect(() => {
-	    if (route.area !== 'read' || !route.slug || !model.pagesBySlug.has(route.slug)) return
+	    if (route.area !== 'read') {
+	      if (placeRef.current !== route.area && !route.query.has('line')) window.scrollTo(0, 0)
+	      placeRef.current = route.area
+	      return
+	    }
+	    if (!route.slug || !model.pagesBySlug.has(route.slug)) {
+	      if (placeRef.current !== routeKey) window.scrollTo(0, 0)
+	      placeRef.current = routeKey
+	      return
+	    }
 	    store('nw.last.' + bookKey, route.slug)
 	    const at = route.query.get('at')
 	    if (at) {
@@ -280,18 +300,19 @@ watch 重渲染先写临时目录再 rename 换入 `index.html`，所以浏览�
 	        if (!el) { try { el = document.getElementById(decodeURIComponent(at)) } catch {} }
 	        if (!el) return false
 	        for (let p = el.parentElement; p; p = p.parentElement) if (p.tagName === 'DETAILS') p.open = true
-	        el.scrollIntoView({ block: 'center' })
+	        const target = el.querySelector('.code-row.traced') || el
+	        const alignTop = target.offsetHeight > innerHeight / 2 || target.querySelector('h2,h3')
+	        target.scrollIntoView({ block: alignTop ? 'start' : 'center' })
 	        el.classList.add('flash')
 	        setTimeout(() => el.classList.remove('flash'), 1800)
 	        return true
 	      }
 	      const t1 = setTimeout(() => { if (!scrollToTarget()) t2 = setTimeout(scrollToTarget, 120) }, 30)
-	      placeRef.current = [route.area, route.slug].join('|')
+	      placeRef.current = routeKey
 	      return () => { alive = false; clearTimeout(t1); if (t2) clearTimeout(t2) }
 	    }
-	    const place = [route.area, route.slug].join('|')
-	    if (placeRef.current !== place) {
-	      placeRef.current = place
+	    if (placeRef.current !== routeKey) {
+	      placeRef.current = routeKey
 	      window.scrollTo(0, 0)
 	    }
 	  }, [routeKey, model])
@@ -348,7 +369,7 @@ watch 重渲染先写临时目录再 rename 换入 `index.html`，所以浏览�
 
   const activeArea = route.area === 'index' ? 'docs' : (route.area === 'structure' ? 'graph' : route.area)
   const activeHref = area => {
-    if (area === 'read') return nav.read(readTarget)
+    if (area === 'read') return nav.read(route.area === 'read' && route.slug ? route.slug : readTarget)
     if (area === 'docs') return nav.docs()
     if (area === 'source') return nav.source()
     return '#' + '/' + area
@@ -359,7 +380,7 @@ watch 重渲染先写临时目录再 rename 换入 `index.html`，所以浏览�
     <div className="app-shell">
       <header className="topbar">
         <div className="topbar-inner">
-          <a className="brand" href={nav.read(readTarget)} aria-label="回到阅读">neoweb</a>
+          <a className="brand" href="#/cover" title="卷首与全书目录" aria-label="回到卷首"><Icon name="weave" size={30}/><span>Neoweb</span></a>
           <nav className="tabs" aria-label="场景">
             {NAV_ITEMS.map(it => (
               <a key={it.key} className="tab" data-tab={it.key} href={activeHref(it.key)}
@@ -370,7 +391,7 @@ watch 重渲染先写临时目录再 rename 换入 `index.html`，所以浏览�
           </nav>
           <div className="tools">
             <button type="button" className="search-btn" aria-label="搜索全书" onClick={() => setSearchOpen(true)}>
-              <Icon name="search" size={16}/><span className="search-text">搜索全书</span><kbd>Ctrl K</kbd>
+              <Icon name="search" size={16}/><span className="search-text">搜索全书</span><kbd>{/Mac/.test(navigator.platform) ? "⌘ K" : "Ctrl K"}</kbd>
             </button>
             <button type="button" className="icon-btn theme-btn" aria-label="切换明暗主题" onClick={ctx.setTheme}>
               <Icon name={theme === 'dark' ? 'sun' : 'moon'} size={18}/>
@@ -378,6 +399,7 @@ watch 重渲染先写临时目录再 rename 换入 `index.html`，所以浏览�
           </div>
         </div>
       </header>
+      {route.area === 'cover' && <Cover ctx={ctx} last={model.essaysBySlug.get(lastSlug)}/>}
       {activeArea === 'read' && <div className="reading-progress" aria-hidden="true"><ProgressBar/></div>}
       {(route.area === 'docs' || route.area === 'index') && <DocsScene ctx={ctx} type={route.slug}/>}
       {route.area === 'read' && <ReaderScene ctx={ctx} slug={route.slug || readTarget}/>}
@@ -390,8 +412,6 @@ watch 重渲染先写临时目录再 rename 换入 `index.html`，所以浏览�
 	  )
 	}
 
-	const sessionStorageScroll = new Map()
-
 	function ProgressBar() {
 	  const [pct, setPct] = useState(0)
 	  useEffect(() => {
@@ -400,8 +420,15 @@ watch 重渲染先写临时目录再 rename 换入 `index.html`，所以浏览�
 	      setPct(len > 0 ? Math.min(100, Math.max(0, scrollY / len * 100)) : 100)
 	    }
 	    addEventListener('scroll', onScroll, { passive: true })
+	    const observer = new ResizeObserver(onScroll)
+	    observer.observe(document.body)
+	    window.addEventListener('resize', onScroll)
 	    onScroll()
-	    return () => removeEventListener('scroll', onScroll)
+	    return () => {
+	      observer.disconnect()
+	      window.removeEventListener('resize', onScroll)
+	      removeEventListener('scroll', onScroll)
+	    }
 	  }, [])
 	  return <div className="reading-progress-bar" style={{ width: pct + '%' }}/>
 	}
@@ -409,7 +436,7 @@ watch 重渲染先写临时目录再 rename 换入 `index.html`，所以浏览�
 	createRoot(document.getElementById('root')).render(<App/>)
 ~@
 
-定位 `useEffect` 只依赖拼好的 `routeKey`（页签、篇标识、锚点 `at` 三者）和 `model`：watch 热更新替换 `data` 时，读者停留的页签与滚动位置原样不动；换篇或带新 `at` 跳转时才会触发揭示折叠目标与滚动。清理函数里 `alive` 标志与两个 timer 一起收掉，快速连续点击链接时，旧链接的延迟滚动不会把读者从新目标旁边拽走。
+定位 `useEffect` 只依赖拼好的 `routeKey`（页签、篇标识、锚点 `at` 与溯源行号）和 `model`：watch 热更新替换 `data` 时，读者停留的页签与滚动位置原样不动；换篇或带新 `at` 跳转时才会触发揭示折叠目标与滚动。清理函数里 `alive` 标志与两个 timer 一起收掉，快速连续点击链接时，旧链接的延迟滚动不会把读者从新目标旁边拽走。
 
 `ProgressBar` 单独做成组件，滚动只更新那根 2px 进度条的 `style.width`，不让整个 `App` 跟着每次 scroll 事件重渲染。
 
@@ -418,4 +445,239 @@ watch 重渲染先写临时目录再 rename 换入 `index.html`，所以浏览�
 file<jsx> main @
 	<< 入口与状态 >>
 	<< 应用外壳 >>
+~@
+
+## 卷首画的是什么
+
+点击左上角的书标，打开 `#/cover`。原来的阅读地址仍直接打开正文。卷首按部排成书目，按下篇数就地展开，列表模式则把篇名全部摊开。两种排法都从 `parts` 取材。回到这页，原先读到的篇仍然在手边。
+
+右图里，经线沿纸带走，纬线横穿带面。把一个圆的截面转过半圈，两端就以相反的次序接上了。拖动它，能看到同一束线怎样从正面绕到背面。图是插画，不用这条曲线暗示书里的依赖关系。
+
+file<jsx> cover @
+	<< 卷首画稿 >>
+	<< 章首纹样 >>
+	<< 卷首目录 >>
+~@
+
+<< 卷首画稿 >>= @
+	import React, { useState, useRef, useEffect } from 'react'
+	import { Icon } from './icons.jsx'
+
+	const plates = ['交织', '回环', '绳结']
+	const { sin, cos, PI } = Math
+
+	// u 沿带子一圈，v 从带子的一侧走到另一侧。
+	function surface(plate, u, v) {
+	  if (plate === 2) {
+	    const r = 1 + .38 * cos(3*u) + v * .25
+	    return [r*cos(2*u), r*sin(2*u), .56*sin(3*u)]
+	  }
+	  const twist = (plate === 0 ? 1.5 : .5) * u + .54
+	  const radius = 1.05 + .51 * v * cos(twist)
+	  return [radius*cos(u), radius*sin(u), .56*v*sin(twist) + .27*sin(3*u)]
+	}
+
+	function drawPlate(canvas, plate, turn) {
+	  const g = canvas.getContext('2d')
+	  if (!g) return
+	  const pitch = plate === 2 ? .52 : .86
+	  const project = (x, y, z) => {
+	    const a = x*cos(turn) - y*sin(turn)
+	    const b = y*cos(turn) + x*sin(turn)
+	    const h = b*cos(pitch) - z*sin(pitch)
+	    return [a*.962 + h*.274, h*.962 - a*.274, b*sin(pitch) + z*cos(pitch)]
+	  }
+	  // 直纹面只需采两条边界。每个小面按深度由远及近落笔。
+	  const rows = 180, cols = 32
+	  const grid = Array.from({ length: rows+1 }, (_, i) => {
+	    const u = 2*PI*i/rows
+	    const a = project(...surface(plate, u, -1))
+	    const b = project(...surface(plate, u, 1))
+	    return Array.from({length: cols+1}, (_, j) => a.map((v,k) => v+(b[k]-v)*j/cols))
+	  })
+	  const xs = grid.flatMap(row => [row[0][0], row[cols][0]])
+	  const ys = grid.flatMap(row => [row[0][1], row[cols][1]])
+	  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys)
+	  const scale = Math.min(526/(x1-x0), 364/(y1-y0))
+	  const quads = []
+	  for (let i=0; i<rows; i++) for (let j=0; j<cols; j++) {
+	    const pts = [grid[i][j],grid[i+1][j],grid[i+1][j+1],grid[i][j+1]]
+	    quads.push({ i, j, pts, z:pts.reduce((s,p) => s+p[2], 0)/4 })
+	  }
+	  g.setTransform(2,0,0,2,0,0)
+	  g.clearRect(0,0,560,380)
+	  g.translate(280-scale*(x0+x1)/2,190-scale*(y0+y1)/2)
+	  for (const {i,j,pts,z} of quads.sort((a,b) => a.z-b.z)) {
+	    const shade = .5 + .5*cos(i*6*PI/rows + .4)
+	    const light = 31 + shade*13 + z*15
+	    const fill = 'hsl(' + (225-shade*12) + ' 65% ' + light + '%)'
+	    g.beginPath()
+	    for (const [x,y] of pts) g.lineTo(x*scale,y*scale)
+	    g.closePath()
+	    g.fillStyle = g.strokeStyle = fill
+	    g.lineWidth = .45
+	    g.fill()
+	    g.stroke()
+	    g.beginPath()
+	    g.moveTo(pts[0][0]*scale,pts[0][1]*scale)
+	    g.lineTo(pts[1][0]*scale,pts[1][1]*scale)
+	    if (i%3 === 0) g.lineTo(pts[2][0]*scale,pts[2][1]*scale)
+	    g.lineWidth = j%8 === 0 ? 1.42 : 1.02
+	    g.strokeStyle = 'rgba(219,244,255,' + (.74+.14*z) + ')'
+	    g.stroke()
+	  }
+	}
+
+	function Plate() {
+	  const [plate,setPlate] = useState(0)
+	  const canvas = useRef(null)
+	  const turn = useRef(0)
+	  const dragX = useRef(null)
+	  const frame = useRef(0)
+	  useEffect(() => {
+	    turn.current = 0
+	    drawPlate(canvas.current, plate, 0)
+	    return () => cancelAnimationFrame(frame.current)
+	  }, [plate])
+	  const rotate = delta => {
+	    turn.current += delta
+	    cancelAnimationFrame(frame.current)
+	    frame.current = requestAnimationFrame(() => drawPlate(canvas.current, plate, turn.current))
+	  }
+	  return (
+	    <figure className="plate">
+	      <canvas ref={canvas} width="1120" height="760" tabIndex={0}
+	        aria-label="纸带插图，用左右方向键或水平拖动旋转" title="左右拖动旋转"
+	        onKeyDown={e => {
+	          if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') rotate(e.key === 'ArrowLeft' ? -.15 : .15)
+	        }}
+	        onPointerDown={e => { dragX.current = e.clientX; e.currentTarget.setPointerCapture(e.pointerId) }}
+	        onLostPointerCapture={() => { dragX.current = null }}
+	        onPointerMove={e => {
+	          if (dragX.current === null) return
+	          rotate((e.clientX - dragX.current)*.01)
+	          dragX.current = e.clientX
+	        }}/>
+	      <figcaption>
+	        <button aria-label="上一张插图" onClick={() => setPlate((plate+plates.length-1)%plates.length)}><Icon name="chevron" size={15}/></button>
+	        <span aria-live="polite">FIG. 0{plate+1}　/　{plates[plate]}</span>
+	        <button aria-label="下一张插图" onClick={() => setPlate((plate+1)%plates.length)}><Icon name="chevron" size={15}/></button>
+	      </figcaption>
+	    </figure>
+	  )
+	}
+~@
+
+章首的小图也由线组成。同一个椭圆逐次转动可以画出一束纺锤，逐次换一个圆心又会变成涡旋。换成列表时，图案让位给篇名。
+
+<< 章首纹样 >>= @
+	const Ornament = React.memo(function Ornament({ index }) {
+	  const sample = (count, fn) => Array.from({length:count}, (_, i) => fn(i/(count-1), i))
+	  const paths = sample(32, (t,i) => {
+	    const a = PI*t, v = t*2-1
+	    switch (index % 6) {
+	      case 0: return <ellipse key={i} rx="75" ry="26" transform={`rotate(${t*126-153}) translate(0 ${v*7})`}/>
+	      case 1: return <path key={i} d={`M-122 ${v*26+16} C-58 ${-178+164*t} 58 ${178-164*t} 122 ${-v*26-16}`}/>
+	      case 2: return <rect key={i} x="-53" y="-53" width="106" height="106" transform={`translate(${v*32} 0) rotate(${t*91}) scale(${1-.58*t})`}/>
+	      case 3: return <ellipse key={i} rx="31" ry="53" transform={`translate(${v*65} ${23*sin(2*a)}) rotate(-32)`}/>
+	      case 4: return <path key={i} d={`M0 -71 L70 34 L-70 34Z`} transform={`rotate(${t*94}) scale(${1-.7*t})`}/>
+	      default: return <ellipse key={i} cx="27" rx="49" ry="27" transform={`rotate(${2*a*180/PI})`}/>
+	    }
+	  })
+	  return <svg viewBox="-140 -87 280 174" aria-hidden="true" stroke="currentColor" strokeWidth="1.05"
+	              fill="none"><g transform={index>=6 ? 'rotate(24) scale(.84)' : undefined}>{paths}</g></svg>
+	})
+~@
+
+卷首导语从第一篇首段取。遇到指令、公式或太长的段落就让它留在正文里，不截取半句充当简介。没有部名的散篇用篇名作入口。部内各篇沿子树按原书次序展开，完整的层级保留在阅读页左栏。
+
+<< 卷首目录 >>= @
+	function intro(page) {
+	  const first = page?.pieces.find(p => p.kind === 'prose')
+	  const text = first?.lines.find(l => l.trim() && !l.startsWith('#'))?.trim()
+	  return text && text.length <= 145 && !/^[>|*-]|[`$\[<]/.test(text) ? text : ''
+	}
+
+	function chapters(parts, byPath) {
+	  // 每篇单独包在一个无名的 part 里。只用顶层的部切分书目。
+	  function collect(part) {
+	    return [...part.files.map(path => byPath.get(path)).filter(Boolean), ...part.kids.flatMap(collect)]
+	  }
+	  return parts.flatMap(part => {
+	    const entries = collect(part)
+	    return entries.length ? [{ title:part.title || entries[0].title, entries }] : []
+	  })
+	}
+
+	function Section({ ctx, group, index, list, last }) {
+	  const { title, entries } = group
+	  const [expanded,setExpanded] = useState(false)
+	  const open = expanded || list
+	  const prefix = /^(第\s*\d+\s*章|附录\s*[A-Z])\s+(.+)$/.exec(title)
+	  const label = prefix?.[1] || (title === '序' ? '序章' : '第 ' + (index+1) + ' 部')
+	  const name = prefix?.[2] || (title === '序' && entries.length === 2 ? entries.map(e=>e.title).join('与') : title)
+	  return (
+	    <section className={'volume ink-' + index%6}>
+	      <a className="volume-link" href={ctx.nav.read(entries[0].slug)}>
+	        <div className="ornament"><Ornament index={index}/></div>
+	        <div className="volume-info">
+	          <small>{label}</small>
+	          <h3>{name}</h3>
+	        </div>
+	        <Icon name="arrow"/>
+	      </a>
+	      {!list && <button className="volume-toggle" aria-expanded={open} onClick={()=>setExpanded(v=>!v)}>
+	        {entries.length} 篇 <Icon name="chevronDown" size={14}/>
+	        {entries.some(e=>e.slug === last) && <span>上次阅读</span>}
+	      </button>}
+	      {open && <div className="volume-list">
+	        {entries.map(e=><a key={e.slug} aria-current={e.slug === last ? 'location' : undefined}
+	            href={ctx.nav.read(e.slug)}>{e.title}<Icon name="chevron" size={14}/></a>)}
+	      </div>}
+	    </section>
+	  )
+	}
+
+	export function Cover({ctx, last}) {
+	  const { data, nav } = ctx
+	  const [list,setList] = useState(() => ctx.store('nw.contents') === 'list')
+	  const groups = React.useMemo(() => chapters(data.parts, new Map(data.essays.map(e=>[e.path,e]))), [data])
+	  const first = data.essays[0]
+	  if (!first) return <main className="front"><h1>{data.title}</h1></main>
+	  const description = intro(data.pages[0])
+	  return (
+	    <main className="front">
+	      <div className="jacket">
+	        <div className="jacket-text">
+	          <div className="edition">{data.chunks.length ? 'Literate programming' : 'Digital edition'}</div>
+	          <h1 className={data.title.length > 10 || /[^ -~]/.test(data.title) ? 'long' : ''}>{data.title}</h1>
+	          {description && <p>{description}</p>}
+	          <div className="jacket-actions">
+	            <a className="begin" href={nav.read(last?.slug || first.slug)} title={last?.title}>{last ? '继续阅读' : '开始阅读'}<Icon name="arrow"/></a>
+	            {(data.chunks.length>0 || data.notes.length>0) && <a href={nav.graph()}><Icon name="network" size={17}/>结构图谱</a>}
+	          </div>
+	        </div>
+	        <Plate/>
+	      </div>
+	      <div className="contents-head">
+	        <h2>全书目录</h2>
+	        <div className="totals">
+	          <span>{data.essays.length} 篇</span>
+	          {data.chunks.length>0 && <span>{data.chunks.length} 个程序块</span>}
+	          {data.notes.length>0 && <span>{data.notes.length} 条笔记</span>}
+	        </div>
+	        <div className="layout-switch">
+	          {[false,true].map(mode=><button key={String(mode)} aria-pressed={mode===list}
+	            aria-label={mode ? '列表目录' : '图文目录'} title={mode ? '列表目录' : '图文目录'}
+	            onClick={()=>{setList(mode);ctx.store('nw.contents',mode?'list':'grid')}}>
+	            <Icon name={mode?'list':'tiles'} size={17}/>
+	          </button>)}
+	        </div>
+	      </div>
+	      <div className={'volumes' + (list?' as-list':'')}>
+	        {groups.map((g,i)=><Section key={g.entries[0].slug} ctx={ctx} group={g} index={i} list={list} last={last?.slug}/>)}
+	      </div>
+	    </main>
+	  )
+	}
 ~@

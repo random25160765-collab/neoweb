@@ -32,7 +32,7 @@
 
 `vendor/web/` 根上还放着几样不进 npm 解析链的小件：
 
-- `fonts/`：西文字体 latin `woff2` 子集（Inter、Newsreader、IBM Plex Mono）加上四份内嵌中文字体子集（Noto Serif CJK SC / Noto Sans CJK SC 的 Regular 与 Bold，同源即思源宋体与思源黑体），以及各自的 OFL 许可文本。中文子集收录 GB2312 一级常用字 3755 个、全角标点与常用符号，再并入本书全部字稿与界面文案出现过的字符（共约 6300 字），四份合计约 2.7 MB。这样 Windows 上不装任何中文字体也不会掉回发虚的点阵宋体；子集外的极生僻字再由系统 `"Noto Serif CJK SC"`、`"Songti SC"` 等接力。
+- `fonts/`：西文用 Inter、Newsreader、IBM Plex Mono 的 Latin 子集。中文用 Noto Serif CJK SC 2.003 的 Regular 和 Bold，以及 [Google Fonts 的 Noto Sans SC](https://github.com/google/fonts/tree/main/ofl/notosanssc) 2.004 可变字体。三份 WOFF2 合计约 4 MB。制作子集时，先把 GB2312 一级区的字节对按 GB2312 解码，得到 3755 个汉字，再并入书稿与界面用字、标点和常用符号，交给 fontTools 裁剪。直接把字节对当作 Unicode 码位会选错字。
 - `graphviz/graphviz.js`：`@hpcc-js/wasm` 包里的 graphviz 单模块（约 830 KB，WASM 已编码内嵌其中，运行时不请求外部 `.wasm` 文件）。整包 `@hpcc-js/wasm` 解压有四十多 MB，只拿这一个模块就把其余引擎甩掉了。阅读器只在正文真遇到 `dot` / `graphviz` 围栏时才惰性初始化它一次。
 
 ## 三、前端渲染失败时的降级
@@ -48,5 +48,5 @@
 
 - `nw` 二进制现在只链接 C++ 标准库与 libc，不再静态或动态链接 GPL-3 的 `source-highlight`。
 - React 与 ReactDOM 是 MIT，`markdown-it` 是 MIT，`esbuild` 是 MIT，`highlight.js` 是 BSD-3-Clause，`KaTeX` 是 MIT，它们各自 tarball 里都有 LICENSE 副本。
-- Inter、Newsreader、IBM Plex Mono 与 Noto CJK（思源宋体/黑体）字体都是 SIL Open Font License 1.1，允许内嵌分发与修改子集（修改后不以保留字为名宣称原版）并要求保留许可声明（已放在 `vendor/web/fonts/`，Noto CJK 见 `noto-cjk-LICENSE.txt`）。
+- Inter、Newsreader、IBM Plex Mono 与 Noto CJK（思源宋体/黑体）字体都是 SIL Open Font License 1.1，允许内嵌分发与修改子集（修改后不以保留字为名宣称原版）并要求保留许可声明（已放在 `vendor/web/fonts/`，宋体见 `noto-cjk-LICENSE.txt`，黑体见 `noto-sans-sc-LICENSE.txt`）。
 - `@hpcc-js/wasm` 的 graphviz 模块上游许可见 `vendor/web/graphviz/LICENSE.txt`。项目本体沿用 GPL-3.0-or-later；这些宽许可（MIT/BSD/OFL）与它相容，但保留各自的 LICENSE 文件仍是分内之事。

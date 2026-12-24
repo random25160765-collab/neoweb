@@ -201,12 +201,14 @@ Markdown 渲染出的 HTML 交给 `dangerouslySetInnerHTML`，但 `dot` 围栏�
 	  return (
 	    <figure className={'chunk-card' + (traceLine ? ' has-trace' : '')} id={'c-' + c.id} data-chunk={c.id} ref={cardRef}>
 	      <figcaption className="chunk-head">
-	        <span className="seq">{seq ? '#' + seq : '#' + c.id}</span>
-	        <a className="cname" href={c.essaySlug ? ctx.nav.read(c.essaySlug, 'c-' + c.id) : undefined}>{'<< ' + c.name + ' >>'}</a>
-	        {c.todo ? <span className="todo-tag">TODO</span> : null}
-	        <span className="homes">
-	          {c.homes.map(h => <a className="home" key={h} href={ctx.nav.source(h)}>{h}</a>)}
-	        </span>
+	        <div className="card-heading">
+	          <span className="seq">{seq ? '#' + seq : '#' + c.id}</span>
+	          <a className="cname" href={c.essaySlug ? ctx.nav.read(c.essaySlug, 'c-' + c.id) : undefined}>{'<< ' + c.name + ' >>'}</a>
+	          {c.todo ? <span className="todo-tag">TODO</span> : null}
+	          <span className="homes">
+	            {c.homes.map(h => <a className="home" key={h} href={ctx.nav.source(h)}>{h}</a>)}
+	          </span>
+	        </div>
 	        <span className="card-actions">
           <button type="button" className="fold-btn icon-btn" aria-expanded={open} aria-label={open ? '收起代码块' : '展开代码块'} title={open ? '收起' : '展开'}
                   onClick={() => setManual(open ? 'fold' : 'show')}><Icon name="chevron" size={16}/></button>
@@ -290,13 +292,13 @@ Markdown 渲染出的 HTML 交给 `dangerouslySetInnerHTML`，但 `dot` 围栏�
 	  const head = (p.lines[0] || '').trim() || (p.isDir ? '目录接线' : '接线')
 	  return (
 	    <div className={'wire-card' + (open ? ' open' : '')}>
-	      <div className="wire-head">
+	      <button type="button" className="wire-head" aria-expanded={open}
+	        aria-label={open ? '收起原文' : `展开原文（${p.lines.length} 行）`}
+	        title={head} onClick={() => setOpen(o => !o)}>
 	        <span className="wire-tag">{p.isList ? '清单' : p.isDir ? '目录' : '接线'}</span>
 	        <code className="wire-summary">{head.length > 72 ? head.slice(0, 72) + '…' : head}</code>
-        <button type="button" className="wire-toggle icon-btn" aria-expanded={open}
-          aria-label={open ? '收起原文' : `展开原文（${p.lines.length} 行）`} title={open ? '收起原文' : `展开原文（${p.lines.length} 行）`}
-          onClick={() => setOpen(o => !o)}><Icon name="chevron" size={16}/></button>
-	      </div>
+        <span className="wire-toggle icon-btn"><Icon name="chevron" size={16}/></span>
+	      </button>
 	      {open && (
 	        <div className="wire-body">
 	          {p.lines.map((l, i) => (
@@ -349,10 +351,12 @@ Markdown 渲染出的 HTML 交给 `dangerouslySetInnerHTML`，但 `dot` 围栏�
 	             data-note-type={n.type} data-note-id={n.id} ref={cardRef}>
 	      {n.anchor !== 'n-' + n.idx && <span className="anchor-alias" id={n.anchor}></span>}
 	      <header className="note-head">
-	        <span className="note-badge">{n.typeLabel}</span>
-	        <strong className="note-title">{n.title}</strong>
-	        {n.name && n.name !== n.title ? <code className="note-fullname">{n.name}</code> : null}
-	        {n.id ? <code className="note-bid">^{n.id}</code> : null}
+	        <div className="card-heading">
+	          <span className="note-badge">{n.typeLabel}</span>
+	          <strong className="note-title">{n.title}</strong>
+	          {n.name && n.name !== n.title ? <code className="note-fullname">{n.name}</code> : null}
+	          {n.id ? <code className="note-bid">^{n.id}</code> : null}
+	        </div>
 	        <span className="card-actions">
           <button type="button" className="fold-btn note-toggle icon-btn" aria-expanded={open} aria-label={open ? '收起知识卡' : '展开知识卡'} title={open ? '收起' : '展开'}
                   onClick={() => setManual(open ? 'fold' : 'show')}><Icon name="chevron" size={16}/></button>
@@ -524,12 +528,15 @@ Markdown 渲染出的 HTML 交给 `dangerouslySetInnerHTML`，但 `dot` 围栏�
 	          ))}
 	        </div>
 	      </div>
+	      {rows.every(r => r.hidden) && <p className="lead">没有符合筛选条件的条目。</p>}
 	      <ul className="task-list">
 	        {rows.filter(r => !r.hidden).map(r => (
 	          <li className="task-item" data-task-done={r.doneState} key={r.n.idx}>
 	            <div className="task-item-head">
-	              <span className="task-state">{r.doneState === '1' ? '[x]' : r.doneState === '0' ? '[ ]' : ''}</span>
-	              <strong>{r.n.title}</strong>
+	              {r.doneState !== 'unknown' && <span className="task-state">{r.doneState === '1' ? '[x]' : '[ ]'}</span>}
+	              <strong>{r.n.essaySlug
+	                ? <a href={ctx.nav.read(r.n.essaySlug, 'n-' + r.n.idx)}>{r.n.title}</a>
+	                : r.n.title}</strong>
 	            </div>
 	            {r.n.fields.length > 0 && (
 	              <div className="note-fields">
@@ -540,7 +547,7 @@ Markdown 渲染出的 HTML 交给 `dangerouslySetInnerHTML`，但 `dot` 围栏�
 	            {r.checks.map((c, i) => <div className="task-check" key={i}>{c.done ? '[x] ' : '[ ] '}{c.label}</div>)}
 	            <div className="task-meta">
 	              {r.n.essaySlug && (
-	                <a href={ctx.nav.read(r.n.essaySlug, 'n-' + r.n.idx)}>出处与反查：第 {r.n.line} 行 ↗</a>
+	                <a href={ctx.nav.read(r.n.essaySlug, 'n-' + r.n.idx)}>{ctx.model.essaysBySlug.get(r.n.essaySlug)?.title} · 第 {r.n.line} 行 ↗</a>
 	              )}
 	              <span>正文引用 {r.backCount} 处</span>
 	            </div>

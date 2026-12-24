@@ -7,7 +7,7 @@
 `Book.parts` 是一棵树：`title` 非空的是部，本层散篇在 `files`（存源路径），子部在 `kids`。`SideToc` 按这棵树直接渲染可折叠的树形导航，不再额外铺平成首页表格；`findTrail` 沿树查出当前篇所属的部名链，给正文上方的面包屑用。篇号与「上一篇/下一篇」页脚始终查 `essays`（即 `book.order` 先序），与 `Book` 承诺的页序严格一致。
 
 << 目录工具 >>= @
-	import React, { useState, useMemo } from 'react'
+	import React, { useState, useMemo, useRef, useEffect } from 'react'
 	import { Icon } from './icons.jsx'
 	import { ChunkCard, NoteCard, WireCard, ProsePiece, TaskPanel } from './cards.jsx'
 
@@ -21,9 +21,48 @@
 	  return null
 	}
 
-	function SideToc({ ctx, parts, currentSlug, onNavigate }) {
+	function SideToc({ ctx, parts, currentSlug, drawer, onNavigate }) {
 	  const [closed, setClosed] = useState(() => new Set())
+	  const root = useRef(null)
+	  const sequence = useMemo(() => new Map(ctx.data.essays.map((e,i) => [e.path, i+1])), [ctx.data.essays])
+	  const branches = useMemo(() => {
+	    const ids = []
+	    function visit(list, prefix) {
+	      list.forEach((part,i) => {
+	        const key = prefix ? prefix + '-' + i : String(i)
+	        if (part.title) ids.push(key)
+	        visit(part.kids, key)
+	      })
+	    }
+	    visit(parts, '')
+	    return ids
+	  }, [parts])
+	  const collapsed = branches.length > 0 && closed.size === branches.length
+	  useEffect(() => {
+	    const box = root.current
+	    const current = box.querySelector('.here')
+	    if (!current) return
+	    const y = current.getBoundingClientRect().top - box.getBoundingClientRect().top
+	    if (y < 0 || y + current.offsetHeight > box.clientHeight) box.scrollTop += y - box.clientHeight/3
+	  }, [currentSlug, closed, drawer])
 	  const essaysByPath = useMemo(() => new Map(ctx.data.essays.map(e => [e.path, e])), [ctx.data.essays])
+	  useEffect(() => {
+	    const target = ctx.model.essaysBySlug.get(currentSlug)?.path
+	    setClosed(before => {
+	      if (!before.size) return before
+	      const next = new Set(before)
+	      function reveal(list, prefix) {
+	        return list.some((part,i) => {
+	          const key = prefix ? prefix + '-' + i : String(i)
+	          if (!part.files.includes(target) && !reveal(part.kids,key)) return false
+	          next.delete(key)
+	          return true
+	        })
+	      }
+	      reveal(parts, '')
+	      return next
+	    })
+	  }, [currentSlug, parts])
 	  const toggle = key => setClosed(prev => {
 	    const next = new Set(prev)
 	    if (next.has(key)) next.delete(key); else next.add(key)
@@ -36,7 +75,7 @@
 	    return (
 	      <a key={key} className={'side-link ft-row ft-leaf' + (here ? ' here' : '')} title={e.title}
 	         href={ctx.nav.read(e.slug)} onClick={onNavigate} aria-current={here ? 'page' : undefined}>
-	        <span className="ft-caret-sp"/><span className="ft-lead-ic"><span className="ft-dot"/></span><span className="ft-label">{e.title}</span>
+	        <span className="page-no">{String(sequence.get(f)).padStart(2,"0")}</span><span className="ft-label">{e.title}</span>
 	      </a>
 	    )
 	  }
@@ -55,7 +94,7 @@
 	      <div className="ft-branch-group" key={key}>
 	        <button type="button" className="ft-row ft-branch" title={p.title} aria-expanded={open} onClick={() => toggle(key)}>
 	          <Icon name="chevron" size={13} className={'ft-caret' + (open ? ' open' : '')}/>
-	          <Icon name="folder" size={14} className="ft-folder"/>
+
 	          <span className="ft-label">{p.title}</span>
 	        </button>
 	        {open && (
@@ -67,11 +106,21 @@
 	      </div>
 	    )
 	  })
-	  return <div className="side-toc-inner ftree">{renderParts(parts, '')}</div>
+	  return <>
+	    <div className="side-heading">
+	      <a className="toc-home" href="#/cover" title="打开图文目录"><Icon name="library" size={17}/>全书目录</a>
+	      {branches.length>0 && <button className="icon-btn" title={collapsed?'全部展开':'全部收起'}
+	        aria-label={collapsed?'全部展开':'全部收起'} onClick={() => setClosed(new Set(collapsed ? [] : branches))}>
+	        <Icon name={collapsed?'chevronsDown':'chevronsUp'} size={17}/>
+	      </button>}
+	      <button className="icon-btn drawer-close" aria-label="关闭全书目录" onClick={onNavigate}><Icon name="x"/></button>
+	    </div>
+	    <div ref={root} className="side-toc-inner ftree">{renderParts(parts, '')}</div>
+	  </>
 	}
 ~@
 
-左栏目录与文件树共用一套树形行语言：章/部是带旋转 chevron 与文件夹图标的分支（点击折叠/展开，`closed` 集合记在根组件里，收起再展开不丢状态），篇是带圆点的叶子；两者图标的列起点与文字起点严格对齐。`.ft-kids` 只画一条 1px 的左侧引导竖线，叶子和子分支统一缩进 13px。长篇名单行省略号截断，完整标题放在 `title` 里，不再出现两三行折行把目录撑得长短不齐。
+书的目录和产物的文件树都能收起分支。目录左边留给篇号，标题折行后仍从第一行的文字起点读。翻到远处的一篇时，目录只移动自己的滚动条，让正在读的篇出现在眼前。
 
 ## 二、文档场景：管理项目文档索引与书签
 
@@ -87,14 +136,14 @@
 	  const cats = useMemo(() => {
 	    const counts = new Map()
 	    for (const n of data.notes) counts.set(n.type, (counts.get(n.type) || 0) + 1)
-	    return [...model.catTypes].map(([t, label]) => ({ type: t, label: label + '索引', count: counts.get(t) || 0 }))
+	    return [...model.catTypes].map(([t, label]) => ({ type: t, label, count: counts.get(t) || 0 }))
 	  }, [data.notes, model.catTypes])
 	  const selType = cats.some(c => c.type === type) ? type : (cats[0]?.type || '')
 
 	  return (
 	    <div className="docs-layout">
 	      <aside className="docs-side" aria-label="项目文档与书签">
-	        {cats.length > 0 && <div className="doc-group-label">项目文档索引</div>}
+	        {cats.length > 0 && <div className="side-heading"><Icon name="layers" size={17}/>文档索引</div>}
 	        {cats.map(c => (
 	          <a key={c.type} className={'doc-cat ft-row ft-leaf' + (c.type === selType ? ' here' : '')}
 	             data-index-type={c.type} title={c.label} href={nav.docs(c.type)}>
@@ -118,7 +167,7 @@
       </aside>
       <main className="docs-main">
         {selType ? (
-          <TaskPanel ctx={ctx} type={selType}/>
+          <TaskPanel key={selType} ctx={ctx} type={selType}/>
         ) : (
           <div className="doc-empty">
             <h1>项目文档</h1>
@@ -156,6 +205,33 @@
 	    } catch { return { sel: '', ov: {} } }
 	  })
 	  const [drawer, setDrawer] = useState(false)
+	  const [focus, setFocus] = useState(false)
+	  useEffect(() => {
+	    const narrow = matchMedia('(max-width: 860px)')
+	    const reset = () => { setDrawer(false); setFocus(false) }
+	    narrow.addEventListener('change', reset)
+	    return () => narrow.removeEventListener('change', reset)
+	  }, [])
+	  const prefs = useRef(null)
+	  const trigger = useRef(null)
+	  useEffect(() => {
+	    const close = () => { if (prefs.current) prefs.current.open = false }
+	    const outside = e => { if (!prefs.current?.contains(e.target)) close() }
+	    const escape = e => {
+	      if (e.key !== 'Escape' || ctx.searchOpen || document.querySelector('#peek')) return
+	      if (prefs.current?.open) close()
+	      else if (trigger.current?.getAttribute('aria-expanded') === 'true') { setDrawer(false); trigger.current?.focus() }
+	      else setFocus(false)
+	    }
+	    close()
+	    setDrawer(false)
+	    document.addEventListener('keydown', escape)
+	    document.addEventListener('pointerdown', outside)
+	    return () => {
+	      document.removeEventListener('keydown', escape)
+	      document.removeEventListener('pointerdown', outside)
+	    }
+	  }, [slug, ctx.searchOpen])
 	  const saveView = (sel, ov) => {
 	    setViewState({ sel, ov })
 	    const idx = Number(sel)
@@ -190,12 +266,50 @@
 	    return out
 	  }, [page])
 
+	  const rail = useRef(null)
+	  useEffect(() => {
+	    const pane = rail.current
+	    if (!pane) return
+	    pane.scrollTop = 0
+	    const links = Array.from(pane.querySelectorAll('[data-section]'))
+	    const sections = links.map(a => document.getElementById(a.dataset.section))
+	    let active = pane.querySelector('[aria-current]')
+	    function track() {
+	      if (!pane.offsetWidth) return
+	      const line = document.querySelector('.topbar').offsetHeight + 48
+	      let next = -1
+	      for (const [i,el] of sections.entries()) {
+	        if (!el) continue
+	        if (el.getBoundingClientRect().top > line) break
+	        next = i
+	      }
+	      if (window.innerHeight + scrollY >= document.documentElement.scrollHeight - 2) next = links.length-1
+	      const link = links[next]
+	      if (active === link) return
+	      active?.removeAttribute('aria-current')
+	      active = link
+	      if (!link) return
+	      link.setAttribute('aria-current','location')
+	      const y = link.getBoundingClientRect().top - pane.getBoundingClientRect().top
+	      if (y < 0 || y + link.offsetHeight > pane.clientHeight) pane.scrollTop += y - pane.clientHeight/3
+	    }
+	    const observer = new ResizeObserver(track)
+	    observer.observe(document.body)
+	    observer.observe(pane)
+	    window.addEventListener('scroll', track, {passive:true})
+	    track()
+	    return () => {
+	      observer.disconnect()
+	      window.removeEventListener('scroll', track)
+	    }
+	  }, [headings, focus])
 	  const chunkPieces = useMemo(() => (page?.pieces || []).filter(p => p.kind === 'chunk'), [page])
 
 	  if (!page) {
 	    return <main className="page-wrap"><h1>没有这一篇</h1><p><a href={nav.read()}>回到阅读</a></p></main>
 	  }
 	  const idxInBook = data.essays.findIndex(e => e.slug === slug)
+	  const marked = ctx.bookmarks.some(b => b.kind==='essay' && b.id===slug)
 	  const prev = idxInBook > 0 ? data.essays[idxInBook - 1] : null
 	  const next = idxInBook >= 0 && idxInBook + 1 < data.essays.length ? data.essays[idxInBook + 1] : null
 	  const trail = findTrail(data.parts, page.path) || []
@@ -204,34 +318,35 @@
 	  const atParam = ctx.route.query.get('at') || ''
 
 	  return (
-	    <div className="read-layout">
+	    <div className={'read-layout' + (focus ? ' focused' : '')}>
+	      {drawer && <button className="toc-shade" aria-label="收起目录" onClick={()=>setDrawer(false)}/>}
 	      <aside className={'toc-side' + (drawer ? ' open' : '')} aria-label="全书目录">
-	        <a className="toc-book-title" href={nav.read()}>{data.title}</a>
-	        <SideToc ctx={ctx} parts={data.parts} currentSlug={slug} onNavigate={() => setDrawer(false)}/>
+	        <SideToc ctx={ctx} parts={data.parts} currentSlug={slug} drawer={drawer} onNavigate={() => setDrawer(false)}/>
 	      </aside>
 	      <main className="reader-main" style={{ fontSize: ctx.fontSize + 'px' }}>
 	        <div className="reader-top-meta">
-          <button type="button" className="icon-btn drawer-btn" aria-label="打开全书目录" title="全书目录" onClick={() => setDrawer(o => !o)}><Icon name="menu" size={18}/></button>
-          <span className="pos">{idxInBook >= 0 ? String(idxInBook + 1).padStart(2, '0') : '—'} / {data.essays.length}</span>
-          <span className="essay-path">{page.path}</span>
-          <span className="font-tools">
-            <button type="button" className="icon-btn" title="减小字号" aria-label="减小字号" onClick={() => ctx.resizeFont(-1)}>A−</button>
-            <button type="button" className="icon-btn" title="增大字号" aria-label="增大字号" onClick={() => ctx.resizeFont(1)}>A+</button>
-          </span>
+	          <button ref={trigger} type="button" className="icon-btn drawer-btn" aria-expanded={drawer}
+	            aria-label="打开全书目录" title="全书目录" onClick={() => setDrawer(o => !o)}><Icon name="menu" size={18}/></button>
+	          <span className="pos">{String(idxInBook+1).padStart(2, '0')} / {data.essays.length}</span>
+	          <span className="breadcrumb" title={page.path}>{trail.join(' / ') || data.title}</span>
+	          <button type="button" title={marked?'取消本篇书签':'收藏本篇'} aria-label="收藏本篇"
+	            className={'icon-btn bookmark-btn' + (marked?' on':'')} aria-pressed={marked}
+	            onClick={()=>ctx.toggleBookmark({kind:'essay',id:slug,title:page.title,slug})}><Icon name="bookmark" size={17}/></button>
 	        </div>
-	        {trail.length > 0 && <div className="breadcrumb">{trail.map(t => <span key={t}>{t}</span>)}</div>}
-	        <h1 className="essay-title">{page.title}</h1>
-
-	        {data.views.length > 0 && (
+	        <div className="article-heading">
+	          <h1 className="essay-title">{page.title}</h1>
+	          <div className="reading-tools">
+	            <span className="essay-path" title={page.path}>{page.path}</span>
+	          {data.views.length > 0 && (
 	          <div className="view-bar">
-	            <label className="view-label">阅读视图
+	            <label className="view-label"><Icon name="book" size={16}/>
 	              <select className="view-select" aria-label="阅读视图" value={viewState.sel}
 	                      onChange={e => saveView(e.target.value, {})}>
 	                <option value="">完整原稿</option>
 	                {data.views.map((v, i) => <option key={v.name} value={String(i)}>{v.name}</option>)}
 	              </select>
 	            </label>
-            <details className="preferences">
+            <details ref={prefs} className="preferences">
               <summary aria-label="按类型调整" title="按类型调整"><Icon name="sliders" size={16}/></summary>
 	              <div className="pref-grid">
 	                {sideTypes.map(([type, label]) => (
@@ -247,11 +362,19 @@
 	                ))}
 	              </div>
 	            </details>
-	            <button type="button" className="reset-view icon-btn" aria-label="恢复原稿" title="恢复原稿（重置视图偏好）" onClick={() => saveView('', {})}><Icon name="rotateCcw" size={15}/></button>
+	            <button type="button" className="reset-view icon-btn" aria-label="恢复原稿" title="恢复原稿（重置视图偏好）" onClick={() => { saveView('', {}); prefs.current.open = false }}><Icon name="rotateCcw" size={15}/></button>
 	          </div>
 	        )}
 
-	        <div className="essay-body">
+	            <div className="font-tools">
+	              <button type="button" className="icon-btn" title="减小字号" aria-label="减小字号" disabled={ctx.fontSize<=15} onClick={() => ctx.resizeFont(-1)}>A−</button>
+	              <button type="button" className="icon-btn" title="增大字号" aria-label="增大字号" disabled={ctx.fontSize>=23} onClick={() => ctx.resizeFont(1)}>A+</button>
+	              <button type="button" className="icon-btn focus-toggle" title={focus?'退出专注阅读':'专注阅读'}
+	                aria-label="专注阅读" aria-pressed={focus} onClick={()=>setFocus(!focus)}><Icon name={focus?'shrink':'expand'} size={16}/></button>
+	            </div>
+	          </div>
+	        </div>
+	        <div className="essay-body" key={slug}>
 	          {page.pieces.map((p, i) => {
 	            if (p.kind === 'prose') return <ProsePiece key={'p' + i} ctx={ctx} sourceFile={page.path} piece={p} mode={resolveMode('prose')} omitH1={i === firstProseIdx}/>
 	            if (p.kind === 'chunk') {
@@ -275,10 +398,10 @@
 	        </nav>
 	      </main>
 	      <aside className="rail-side" aria-label="本篇索引">
-	        <div className="rail-inner">
-	          <strong>本篇目录</strong>
+	        {(headings.length>0 || chunkPieces.length>0) && <div className="side-heading"><Icon name="outline" size={17}/>本篇索引</div>}
+	        <div ref={rail} className="rail-inner">
 	          {headings.map(h => (
-	            <a key={h.id + h.text} className={'rail-link lv' + h.level} href={nav.read(slug, h.id)}>{h.text}</a>
+	            <a data-section={h.id} key={h.id + h.text} className={'rail-link lv' + h.level} href={nav.read(slug, h.id)}>{h.text}</a>
 	          ))}
 	          {chunkPieces.length > 0 && <strong className="rail-chunks-title">代码块 · {chunkPieces.length}</strong>}
 	          {chunkPieces.map(p => {
