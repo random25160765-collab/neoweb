@@ -380,7 +380,7 @@ watch 重渲染先写临时目录再 rename 换入 `index.html`，所以浏览�
     <div className="app-shell">
       <header className="topbar">
         <div className="topbar-inner">
-          <a className="brand" href="#/cover" title="卷首与全书目录" aria-label="回到卷首"><Icon name="weave" size={30}/><span>Neoweb</span></a>
+          <a className={'brand' + (data.title.length > 10 || /[^ -~]/.test(data.title) ? ' long' : '')} href="#/cover" title={data.title + ' · 卷首与全书目录'} aria-label="回到卷首"><Icon name="weave" size={30}/><span>{data.title}</span></a>
           <nav className="tabs" aria-label="场景">
             {NAV_ITEMS.map(it => (
               <a key={it.key} className="tab" data-tab={it.key} href={activeHref(it.key)}
