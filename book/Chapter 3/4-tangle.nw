@@ -13,6 +13,7 @@ file<cpp> tangle @
 	<< 展开 >>
 	<< 一个文件 >>
 	<< 铺盘 >>
+	<< 结构差异 >>
 	<< tangle 的尾 >>
 ~@
 
@@ -129,6 +130,8 @@ v3 取消回退：含 `::` 的是全名，直接查；不含的拼上写这一�
 			walk(doc, "", "", top->second, false, true, seen, written, errs);
 			for (const Error& e : errs) r.errors.push_back(e.where());
 		}
+
+		<< 知识检查 >>
 		return r;
 	}
 ~@
@@ -462,11 +465,895 @@ $$
 
 最后一行：把命名空间关上。
 
+## 七、知识引用、显式关系与结构断言的检查
+
+知识检查与程序检查共用 `Report`：错误进 `errors`（决定退出码），警告进 `warnings`。规则边界写在这里：
+
+- `[[A]] -> <<B>>;` 与 `[[A]] verb [[B]];` 是显式断言，端点必须存在，verb 必须先用 `relation verb 标签;` 声明；找不到或没声明就是错误，给出声明所在文件与行号。
+- `assert <<A>> uses <<B>>;` 只数 A 体里的直接 `Inst` 行（解析到 B 的次数）。C 代码里的函数调用不是 Neoweb 实例化，不计入。
+- 正文里的 `[[#^id]]` 或 `[[words#^id]]` 明确指向本项目某篇里的块引用：找不到给警告（外部 Wiki 页面链接 `[[页面]]` 找不到同名知识块时按外部链接处理，不报警也不劫持）。
+
+知识检查的实现单独成块，在 `check` 末尾展开：
+
+[[ 排序程序里的两种依赖 ]]<contract> @
+area 综合;
+附录 B 的驱动程序在三轮排序之后各打印一次结果。把打印动作移到一个 C 循环里，运行时仍可能打印三次，原稿的三个展开点却只剩一个。第一条断言能发现这次改写。
+
+再看归并排序。`merge_sort` 要调用 `merge`，读者能在 << sort::merge_sort >> 中看到调用处。两段实现分别接进 `sort.c`，展开前者不会带出后者。第二条断言专门守住这层区别。
+~@
+
+[[ 排序程序里的两种依赖 ]] -> << sort::main >>;
+[[ 排序程序里的两种依赖 ]] -> << sort::merge_sort >>;
+assert << sort::main >> uses << sort::print_result >> exactly 3;
+assert << sort::merge_sort >> independent << sort::merge >>;
+
+<< 知识检查 >>= @
+	// 计数辅助：A 对 B 的直接实例化次数（只看 Line::Inst，不看代码行文本）。
+	auto direct_uses = [&](size_t s, size_t d) {
+		int n = 0;
+		for (const Line& ln : doc.chunks[s].lines) {
+			if (ln.kind != Line::Inst) continue;
+			size_t t = SIZE_MAX;
+			try { t = resolve(doc, ln.name, ln.ns, doc.chunks[s].src_file, ln.no); } catch (Error&) {}
+			if (t == d) ++n;
+		}
+		return n;
+	};
+
+	for (const string& key : doc.review)
+		if (key != "->" && !doc.relation_types.count(key))
+			r.errors.push_back("review 未声明的关系：" + key);
+	// 关系：先查声明过的关系名（"->" 内建，不必声明），再查两个端点。
+	for (const Relation& rel : doc.relations) {
+		if (rel.rel != "->" && !doc.relation_types.count(rel.rel))
+			r.errors.push_back(Error(rel.file, rel.line, "未声明的关系：" + rel.rel +
+			                          "（请先用 relation " + rel.rel + " 标签; 声明）").where());
+		size_t s = relation_end(doc, rel.src, rel.src_ns, rel.src_note, rel.file);
+		size_t d = relation_end(doc, rel.dst, rel.dst_ns, rel.dst_note, rel.file);
+		if (s == SIZE_MAX)
+			r.errors.push_back(Error(rel.file, rel.line, "关系左端点找不到（" +
+			                          string(rel.src_note ? "note" : "chunk") + "）：" + rel.src).where());
+		if (d == SIZE_MAX)
+			r.errors.push_back(Error(rel.file, rel.line, "关系右端点找不到（" +
+			                          string(rel.dst_note ? "note" : "chunk") + "）：" + rel.dst).where());
+	}
+
+	// 结构断言：uses 是严格的直接实例化，不是 C 调用链可达。
+	for (const Assertion& a : doc.asserts) {
+		size_t s = assert_chunk(doc, a.src, a.src_ns);
+		size_t d = assert_chunk(doc, a.dst, a.dst_ns);
+		if (s == SIZE_MAX || d == SIZE_MAX) {
+			if (s == SIZE_MAX)
+				r.errors.push_back(Error(a.file, a.line, "断言里的 chunk 未定义：" +
+				                          reference_name(a.src, a.src_ns)).where());
+			if (d == SIZE_MAX)
+				r.errors.push_back(Error(a.file, a.line, "断言里的 chunk 未定义：" +
+				                          reference_name(a.dst, a.dst_ns)).where());
+			continue;
+		}
+		if (a.op == "independent") {
+			// 从出边起步。自身只有经非空路径回到自己时才算依赖。
+			vector<size_t> todo{s};
+			set<size_t> seen;
+			bool found = false;
+			while (!todo.empty() && !found) {
+				size_t u = todo.back();
+				todo.pop_back();
+				if (!seen.insert(u).second) continue;
+				for (const Line& ln : doc.chunks[u].lines) {
+					if (ln.kind != Line::Inst) continue;
+					size_t v = assert_chunk(doc, ln.name, ln.ns);
+					if (v == d) { found = true; break; }
+					if (v != SIZE_MAX) todo.push_back(v);
+				}
+			}
+			if (found) r.errors.push_back(Error(a.file, a.line,
+				"结构断言失败：<< " + doc.chunks[s].name + " >> independent << " +
+				doc.chunks[d].name + " >>（存在实例化路径）").where());
+			continue;
+		}
+		int n = direct_uses(s, d);
+		if (a.count >= 0 ? n != a.count : n < 1) {
+			string msg = "结构断言失败：<< " + doc.chunks[s].name + " >> uses << " +
+			             doc.chunks[d].name + " >>（直接实例化次数 " + std::to_string(n);
+			if (a.count >= 0) msg += "，要求 " + std::to_string(a.count);
+			msg += "）";
+			r.errors.push_back(Error(a.file, a.line, msg).where());
+		}
+	}
+
+	// 显式块引用 [[#^id]] / [[页#^id]]：找不到给警告；外部 [[页面]] 不打扰。
+	for (const Cite& c : doc.cites) {
+		if (c.kind != "block") continue;
+		if (cite_target(doc, c) == SIZE_MAX)
+			r.warnings.push_back(Error(c.file, c.line, "找不到知识块的块引用目标：" + c.target).where());
+	}
+~@
+
+## 八、结构化差异报告：`nw diff`
+
+两份书稿快照（两个目录）之间，读者要看的不是「第几行变了」，而是「少了哪篇、哪个标题、哪段论述、哪条知识块、哪块实现、哪根接线、哪条关系」。所以 diff 按**对象身份**比对：
+
+- 篇目按快照内相对路径；标题按 `(篇, 级别, 标题文字)` 的多重集；散文段落、note、chunk 先按内容签名把没变的挑出去，剩下没配对的再按顺序两两配成 `changed`，多出来的才是 `added` / `removed`。因此「只在文件开头插几行空行」不会让任何对象变成变化，行号只用来给新/旧出处定位。
+- chunk 的身份是全名，签名是体里的代码行与实例名（剥过公共缩进，不把行号算进签名）；note 的身份优先用全名、其次用 `^id`，最后才用同文件同类型匿名序号；签名的正文仍然从各自快照的原稿切出来。
+- 接线按 `file` 键与 `dir` 名比对实例全名序列和挂载序列；关系按解析后的 `(源全名, 关系名, 目标全名)` 多重集比对，声明的 `file:line` 只作定位出处。
+- `review_hints` 报告引用减少、显式关联消失、关联对象改动而说明未动。作者可以用 `review 关系名;` 选择要复核的关系。对承诺是否仍然成立的判断留给审阅者。
+
+`nw diff 旧目录 新目录` 输出 JSON。`nw diff --text HEAD~1` 在终端比较上一个提交与工作目录。成功完成比较返回 0，读取或解析失败返回非零。
+
+<< 结构差异 >>= @
+	<< 读入两份原稿 >>
+	<< 按身份配对 >>
+	<< 辨认移动 >>
+	<< 度量原稿篇幅 >>
+	<< 配对散文段落 >>
+	<< 汇总结构差异 >>
+~@
+
+### 一份快照收哪些篇
+
+整本书从目录求篇序。作者也可以只截一章出来比较，此时连目录都没有，就让各篇相对路径充当身份。维护者另存的草稿不应挤进这两列，所以在本仓库的根目录做比较时，从 `book/menu.nw` 所在的 `book/` 开始。
+
+<< 读入两份原稿 >>= @
+	namespace {
+
+	// 收集目录下所有 .nw 文件（相对目录的通用路径，排序；跳过 .git 等隐藏目录）。
+	vector<string> snapshot_files(const string& root) {
+		vector<string> out;
+		if (!std::filesystem::is_directory(root))
+			throw Error(root, 0, "快照目录不存在或不是目录：" + root);
+		auto dir = std::filesystem::path(root);
+		if (std::filesystem::is_regular_file(dir / "book/menu.nw")) dir /= "book";
+		for (auto it = std::filesystem::recursive_directory_iterator(dir);
+		     it != std::filesystem::recursive_directory_iterator(); ++it) {
+			const auto& entry = *it;
+			string base = entry.path().filename().string();
+			if (entry.is_directory() && (has_prefix(base, ".") || base == "node_modules")) {
+				it.disable_recursion_pending();
+				continue;
+			}
+			if (entry.is_symlink() || !entry.is_regular_file()) continue;
+			string rel = std::filesystem::relative(entry.path(), root).generic_string();
+			if (rel.find("/.") != string::npos || (!rel.empty() && rel[0] == '.')) continue;
+			if (rel.size() >= 3 && rel.compare(rel.size() - 3, 3, ".nw") == 0) out.push_back(rel);
+		}
+		std::sort(out.begin(), out.end());
+		return out;
+	}
+
+	// 快照 → Document：能按 book 合并就走 merge（自动只收书收录的篇）；
+	// 只是目录里的几份 .nw（没有 book 或 essay 路径对不上）时退化为宽松拼接，照样能比。
+	Document parse_snapshot(const string& root, vector<string>& files_out) {
+		files_out = snapshot_files(root);
+		vector<Document> docs;
+		for (const string& rel : files_out)
+			docs.push_back(parse(read_file(root + "/" + rel), rel));
+		try {
+			Document merged = merge(docs, root);
+			if (!merged.order.empty()) {
+				files_out = merged.order;
+				return merged;
+			}
+		} catch (Error&) {
+			// 完整书稿中的解析错误须原样报告。只有无清单的节选才按散篇比较。
+			for (const auto& d : docs) if (d.book.declared) throw;
+		}
+		// 没有 book 收录清单（例如只截第一章六篇）时按快照内全部 .nw 宽松合并。
+		Document out;
+		out.main_file = root;
+		out.order = files_out;
+		for (auto& d : docs) {
+			for (auto& c : d.chunks) {
+				if (out.index.count(c.name)) continue;
+				out.index[c.name] = out.chunks.size();
+				out.chunks.push_back(c);
+			}
+			vector<size_t> nmap(d.notes.size(), SIZE_MAX);
+			for (size_t i = 0; i < d.notes.size(); ++i) {
+				Note n = d.notes[i];
+				nmap[i] = out.notes.size();
+				out.notes.push_back(n);
+				if (!n.name.empty() && !out.note_index.count(n.name)) out.note_index[n.name] = nmap[i];
+			}
+			for (auto c : d.cites) {
+				if (c.from_note != SIZE_MAX && c.from_note < nmap.size()) c.from_note = nmap[c.from_note];
+				out.cites.push_back(c);
+			}
+			out.relations.insert(out.relations.end(), d.relations.begin(), d.relations.end());
+			out.asserts.insert(out.asserts.end(), d.asserts.begin(), d.asserts.end());
+			out.views.insert(out.views.end(), d.views.begin(), d.views.end());
+			for (const auto& kv : d.vocab) if (!out.vocab.count(kv.first)) out.vocab.insert(kv);
+			out.review.insert(d.review.begin(), d.review.end());
+			out.field_types.insert(d.field_types.begin(), d.field_types.end());
+			for (const auto& kv : d.relation_types) if (!out.relation_types.count(kv.first)) out.relation_types.insert(kv);
+			for (const auto& kv : d.files) {
+				auto& f = out.files[kv.first];
+				if (f.name.empty()) { f = kv.second; }
+				else {
+					f.body.insert(f.body.end(), kv.second.body.begin(), kv.second.body.end());
+					f.spans.insert(f.spans.end(), kv.second.spans.begin(), kv.second.spans.end());
+				}
+			}
+			for (const auto& kv : d.dirs) {
+				auto& x = out.dirs[kv.first];
+				if (x.name.empty()) x = kv.second;
+				else {
+					x.mounts.insert(x.mounts.end(), kv.second.mounts.begin(), kv.second.mounts.end());
+					x.spans.insert(x.spans.end(), kv.second.spans.begin(), kv.second.spans.end());
+				}
+			}
+			out.scope_marks.insert(out.scope_marks.end(), d.scope_marks.begin(), d.scope_marks.end());
+			out.namespaces.insert(d.namespaces.begin(), d.namespaces.end());
+		}
+		bind_fields(out, root);
+		return out;
+	}
+~@
+
+### 同一件东西改了哪里
+
+有名字的对象先凭名字相认。旧表有新表没有，算删去。两边都有，才比较各自的内容。把位置另放一栏，编辑第一段时就不会连累最后一段。
+
+<< 按身份配对 >>= @
+	string jstr(const string& s) { return json_str(s); }
+
+	string pos_json(const string& file, int line, int end) {
+		return "{\"file\": " + jstr(file) + ", \"line\": " + std::to_string(line) +
+		       ", \"end\": " + std::to_string(end) + "}";
+	}
+
+	// 两个位置供 JSON 输出，label 是人读的简短标识。
+	struct ChangeItem {
+		string kind;         // added | removed | changed | moved
+		string old_pos, new_pos;
+		string extra;
+		string label = "";
+	};
+
+	string changes_json(const vector<ChangeItem>& v) {
+		std::ostringstream o;
+		o << "[";
+		for (size_t i = 0; i < v.size(); ++i) {
+			if (i) o << ", ";
+			o << "{\"kind\": " << jstr(v[i].kind);
+			if (!v[i].old_pos.empty()) o << ", \"old\": " << v[i].old_pos;
+			if (!v[i].new_pos.empty()) o << ", \"new\": " << v[i].new_pos;
+			if (!v[i].extra.empty()) o << ", " << v[i].extra;
+			o << "}";
+		}
+		o << "]";
+		return o.str();
+	}
+
+	// 按键配对的通用比对：same_sig 对同键旧新值是否相等给出判断；不保留唯一键的多重集也能处理。
+	template <typename Map>
+	vector<ChangeItem> diff_keyed(const Map& a, const Map& b,
+	                             const map<string, string>& a_pos, const map<string, string>& b_pos,
+	                             const map<string, string>& a_extra, const map<string, string>& b_extra) {
+		vector<ChangeItem> out;
+		map<string, bool> done;
+		for (const auto& kv : a) {
+			auto it = b.find(kv.first);
+			if (it == b.end()) {
+				out.push_back({"removed", a_pos.at(kv.first), "", a_extra.count(kv.first) ? a_extra.at(kv.first) : "", kv.first});
+				done[kv.first] = true;
+			} else if (kv.second != it->second) {
+				out.push_back({"changed", a_pos.at(kv.first), b_pos.at(kv.first),
+				               a_extra.count(kv.first) ? a_extra.at(kv.first) : "", kv.first});
+				done[kv.first] = true;
+			}
+		}
+		for (const auto& kv : b) {
+			if (done.count(kv.first) || a.count(kv.first)) continue;
+			out.push_back({"added", "", b_pos.at(kv.first), b_extra.count(kv.first) ? b_extra.at(kv.first) : "", kv.first});
+		}
+		return out;
+	}
+~@
+
+一篇只有甲、乙、丙三段。把甲移到最后，三段的序号都变了，乙、丙却仍按原序相邻。能保留的最长顺序是乙、丙，剩下的甲才算移动。两个段落对调时，哪一个曾被剪切过，单看结果无法还原。
+
+<< 辨认移动 >>= @
+	// 插入一段会让之后的行号全部改变。保留新旧共同顺序的一个最长子序列，
+	// 只把离开该序列的对象计为移动。篇与篇之间的移动另按文件名判定。
+	struct Location {
+		string key, file;
+		int line;
+	};
+	void mark_moves(const vector<Location>& before, const vector<Location>& after,
+	                const map<string, string>& old_pos, const map<string, string>& new_pos,
+	                const map<string, string>& extra, vector<ChangeItem>& out) {
+		map<string, Location> now;
+		for (const auto& loc : after) now.emplace(loc.key, loc);
+		map<string, vector<Location>> common;
+		auto moved = [&](const string& key) {
+			out.push_back({"moved", old_pos.at(key), new_pos.at(key), extra.at(key), key});
+		};
+		for (const auto& loc : before) {
+			auto it = now.find(loc.key);
+			if (it == now.end()) continue;
+			if (loc.file != it->second.file) moved(loc.key);
+			else common[loc.file].push_back(it->second);
+		}
+		for (const auto& kv : common) {
+			const auto& v = kv.second;
+			vector<int> tails;
+			vector<size_t> last, parent(v.size(), SIZE_MAX);
+			for (size_t i = 0; i < v.size(); ++i) {
+				size_t j = std::lower_bound(tails.begin(), tails.end(), v[i].line) - tails.begin();
+				if (j) parent[i] = last[j - 1];
+				if (j == tails.size()) { tails.push_back(v[i].line); last.push_back(i); }
+				else { tails[j] = v[i].line; last[j] = i; }
+			}
+			set<size_t> kept;
+			for (size_t i = last.back(); i != SIZE_MAX; i = parent[i]) kept.insert(i);
+			for (size_t i = 0; i < v.size(); ++i)
+				if (!kept.count(i)) moved(v[i].key);
+		}
+	}
+~@
+
+### 两种字数
+
+这里有一个真实的对照。第一章的一次改写把二级标题从 47 个减到 15 个。改写后的六篇一共 3,001 个汉字，其中有 33 个在代码围栏里。要比较论述剩下多少，应当数 2,968 个。若要拿编辑器复核整份原稿，就要把那 33 个算回来。
+
+<< 度量原稿篇幅 >>= @
+	size_t han_in(const string& s) {
+		size_t count = 0;
+		for (size_t i = 0; i + 2 < s.size(); ++i) {
+			unsigned char a = s[i], b = s[i + 1], c = s[i + 2];
+			if ((a & 240) != 224 || (b & 192) != 128 || (c & 192) != 128) continue;
+			int cp = ((a & 15) << 12) | ((b & 63) << 6) | (c & 63);
+			if (0x4e00 <= cp && cp <= 0x9fff) ++count;
+			i += 2;
+		}
+		return count;
+	}
+
+	size_t count_han(const vector<ProseItem>& items) {
+		size_t count = 0;
+		for (const auto& item : items) count += han_in(item.text);
+		return count;
+	}
+
+	size_t source_han(const string& root, const vector<string>& files) {
+		size_t count = 0;
+		for (const auto& f : files) count += han_in(read_file(root + "/" + f));
+		return count;
+	}
+~@
+
+同一句引言可能出现在六篇文章里。先在篇内抵消重复句，只有全书唯一的原段才参与移动判断。余下的段落按篇内次序配对，`changed` 是供人并读的候选。
+
+<< 配对散文段落 >>= @
+	// 散文段落：同篇内先按全文多重集消掉没动的，剩下旧新按序配对成 changed。
+	vector<ChangeItem> diff_paragraphs(const vector<ProseItem>& old_p, const vector<ProseItem>& new_p) {
+		vector<ChangeItem> out;
+		vector<int> a_idx, b_idx;
+		for (size_t i = 0; i < old_p.size(); ++i) if (old_p[i].level == 0) a_idx.push_back(static_cast<int>(i));
+		for (size_t i = 0; i < new_p.size(); ++i) if (new_p[i].level == 0) b_idx.push_back(static_cast<int>(i));
+		// 同文件 + 同文本配对，防止跨篇同段落互相抵消。
+		auto key_of = [](const ProseItem& p) { return p.file + "\x1f" + p.text; };
+		vector<char> amatch(a_idx.size(), 0), bmatch(b_idx.size(), 0);
+		map<string, vector<size_t>> bmap;
+		for (size_t j = 0; j < b_idx.size(); ++j) bmap[key_of(new_p[b_idx[j]])].push_back(j);
+		for (size_t i = 0; i < a_idx.size(); ++i) {
+			auto it = bmap.find(key_of(old_p[a_idx[i]]));
+			if (it == bmap.end() || it->second.empty()) continue;
+			bmatch[it->second.front()] = 1;
+			it->second.erase(it->second.begin());
+			amatch[i] = 1;
+		}
+		// 全书中仅出现一次的原段，允许跨篇配对。重复句不猜身份。
+		map<string, int> old_count, new_count;
+		for (int i : a_idx) ++old_count[old_p[i].text];
+		for (int i : b_idx) ++new_count[new_p[i].text];
+		vector<Location> before, after;
+		map<string, string> old_pos, new_pos, extra;
+		auto unique = [&](const ProseItem& p) { return old_count[p.text] == 1 && new_count[p.text] == 1; };
+		for (size_t i = 0; i < a_idx.size(); ++i) {
+			const auto& p = old_p[a_idx[i]];
+			if (!unique(p)) continue;
+			amatch[i] = 1;
+			before.push_back({p.text, p.file, p.line});
+			old_pos[p.text] = pos_json(p.file, p.line, p.end);
+			extra[p.text] = "\"text\": " + jstr(p.text);
+		}
+		for (size_t i = 0; i < b_idx.size(); ++i) {
+			const auto& p = new_p[b_idx[i]];
+			if (!unique(p)) continue;
+			bmatch[i] = 1;
+			after.push_back({p.text, p.file, p.line});
+			new_pos[p.text] = pos_json(p.file, p.line, p.end);
+		}
+		mark_moves(before, after, old_pos, new_pos, extra, out);
+		// 按文件分组配对剩余项。
+		map<string, vector<size_t>> a_rest, b_rest;
+		for (size_t i = 0; i < a_idx.size(); ++i) if (!amatch[i]) a_rest[old_p[a_idx[i]].file].push_back(a_idx[i]);
+		for (size_t j = 0; j < b_idx.size(); ++j) if (!bmatch[j]) b_rest[new_p[b_idx[j]].file].push_back(b_idx[j]);
+		set<string> files;
+		for (const auto& kv : a_rest) files.insert(kv.first);
+		for (const auto& kv : b_rest) files.insert(kv.first);
+		for (const string& f : files) {
+			const auto& va = a_rest[f];
+			const auto& vb = b_rest[f];
+			size_t n = std::min(va.size(), vb.size());
+			for (size_t k = 0; k < n; ++k) {
+				const ProseItem& x = old_p[va[k]];
+				const ProseItem& y = new_p[vb[k]];
+				out.push_back({"changed", pos_json(x.file, x.line, x.end), pos_json(y.file, y.line, y.end),
+				               "\"old_text\": " + jstr(x.text) + ", \"new_text\": " + jstr(y.text), y.text});
+			}
+			for (size_t k = n; k < va.size(); ++k) {
+				const ProseItem& x = old_p[va[k]];
+				out.push_back({"removed", pos_json(x.file, x.line, x.end), "", "\"text\": " + jstr(x.text), x.text});
+			}
+			for (size_t k = n; k < vb.size(); ++k) {
+				const ProseItem& y = new_p[vb[k]];
+				out.push_back({"added", "", pos_json(y.file, y.line, y.end), "\"text\": " + jstr(y.text), y.text});
+			}
+		}
+		return out;
+	}
+
+	void count_kinds(const vector<ChangeItem>& v, int& added, int& removed, int& changed) {
+		for (const auto& c : v) {
+			if (c.kind == "added") ++added;
+			else if (c.kind == "removed") ++removed;
+			else if (c.kind == "changed") ++changed;
+		}
+	}
+
+	}  // namespace
+~@
+
+### 把结果交给读者
+
+每类对象用自己的身份规则，最后才合成一份报告。下面的顺序也就是读报告的顺序。
+
+<< 汇总结构差异 >>= @
+	string diff_dirs(const string& olddir, const string& newdir, bool text) {
+		vector<string> old_files, new_files;
+		Document od = parse_snapshot(olddir, old_files);
+		Document nd = parse_snapshot(newdir, new_files);
+
+		<< 比较篇目与标题 >>
+		<< 比较两种具名块 >>
+		<< 比较接线与声明 >>
+		<< 比较显式关系 >>
+		<< 生成复核提示 >>
+		<< 输出差异报告 >>
+	}
+~@
+
+先对目录。两版的篇数相同，也可能有整节论述消失。标题连同所在篇和层级一起比较。
+
+<< 比较篇目与标题 >>= @
+	// 一、篇目（文件集）：只报真正多出来或少掉的文件。
+	vector<ChangeItem> essay_changes;
+	map<string, bool> om, nm;
+	for (const auto& f : old_files) om[f] = true;
+	for (const auto& f : new_files) nm[f] = true;
+	for (const auto& f : old_files) if (!nm.count(f)) essay_changes.push_back({"removed", jstr(f), "", ""});
+	for (const auto& f : new_files) if (!om.count(f)) essay_changes.push_back({"added", "", jstr(f), ""});
+
+	// 二、标题：多重集 (file, level, text)，行号不参与是否变化的判断。
+	vector<ProseItem> oh = prose_items(od, olddir), nh = prose_items(nd, newdir);
+	map<string, int> ohc, nhc;
+	map<string, ProseItem> ohs, nhs;
+	for (const auto& h : oh) if (h.level > 0) {
+		string k = h.file + "\x1f" + std::to_string(h.level) + "\x1f" + h.text;
+		ohc[k]++; ohs[k] = h;
+	}
+	for (const auto& h : nh) if (h.level > 0) {
+		string k = h.file + "\x1f" + std::to_string(h.level) + "\x1f" + h.text;
+		nhc[k]++; nhs[k] = h;
+	}
+	vector<ChangeItem> heading_changes;
+	int h2o = 0, h2n = 0;
+	for (const auto& kv : ohc) if (ohs[kv.first].level == 2) h2o += kv.second;
+	for (const auto& kv : nhc) if (nhs[kv.first].level == 2) h2n += kv.second;
+	for (const auto& kv : ohc) {
+		int d = nhc.count(kv.first) ? nhc[kv.first] : 0;
+		for (; d < kv.second; ++d) {
+			const ProseItem& h = ohs[kv.first];
+			heading_changes.push_back({"removed", pos_json(h.file, h.line, h.end), "",
+			                           "\"level\": " + std::to_string(h.level) + ", \"text\": " + jstr(h.text), h.text});
+		}
+	}
+	for (const auto& kv : nhc) {
+		int d = ohc.count(kv.first) ? ohc[kv.first] : 0;
+		for (; d < kv.second; ++d) {
+			const ProseItem& h = nhs[kv.first];
+			heading_changes.push_back({"added", "", pos_json(h.file, h.line, h.end),
+			                           "\"level\": " + std::to_string(h.level) + ", \"text\": " + jstr(h.text), h.text});
+		}
+	}
+~@
+
+再看散文和两张名字表。知识块改了字段也应出现在审稿人眼前。程序块的实例要带上命名空间，否则同一句短名换了指向，比较器仍会判成相同。
+
+<< 比较两种具名块 >>= @
+	// 三、散文段落。
+	vector<ChangeItem> prose_changes = diff_paragraphs(oh, nh);
+
+	// 四、知识块：身份 + 正文/标题/类型/折叠态签名。
+	auto note_sig = [](const Document& d, size_t i, const string& root) {
+		const Note& n = d.notes[i];
+		string b;
+		for (const auto& kv : n.fields) b += kv.first + "\x1e" + kv.second + "\x1f";
+		for (const string& l : note_body(d, i, root)) b += l + "\n";
+		return n.type + "\x1f" + n.title + "\x1f" + n.fold + "\x1f" + b;
+	};
+	auto note_idkey = [](const Note& n, const string& ordinal) {
+		if (!n.name.empty()) return string("name:") + n.name;
+		if (!n.id.empty()) return string("id:") + n.src_file + "#" + n.id;
+		return string("anon:") + n.src_file + ":" + n.type + ":" + ordinal;
+	};
+	auto build_notes = [&](const Document& d, const string& root,
+	                       map<string, string>& sig, map<string, string>& pos, map<string, string>& ext,
+	                       vector<string>& key_by_idx) {
+		map<string, int> ord;
+		for (size_t i = 0; i < d.notes.size(); ++i) {
+			const Note& n = d.notes[i];
+			string okey = std::to_string(ord[n.src_file + n.type]++);
+			string key = note_idkey(n, okey);
+			key_by_idx.push_back(key);
+			// 同名 note 不可能出现（merge 已查重）；匿名同序号为键。
+			sig[key] = note_sig(d, i, root);
+			pos[key] = pos_json(n.src_file, n.line, n.end_line);
+			ext[key] = "\"title\": " + jstr(n.title) + ", \"type\": " + jstr(n.type);
+		}
+	};
+	map<string, string> ons, ops, oext, nns, nps, next;
+	vector<string> onk, nnk;
+	build_notes(od, olddir, ons, ops, oext, onk);
+	build_notes(nd, newdir, nns, nps, next, nnk);
+	vector<ChangeItem> note_changes = diff_keyed(ons, nns, ops, nps, oext, next);
+
+	// 五、程序块：全名为身份，体为签名（含实例名，不含源行号）。
+	auto build_chunks = [](const Document& d,
+	                       map<string, string>& sig, map<string, string>& pos, map<string, string>& ext) {
+		for (const Chunk& c : d.chunks) {
+			string body;
+			for (const Line& ln : c.lines)
+				body += (ln.kind == Line::Inst ? "\x01" + reference_name(ln.name, ln.ns) : ln.text) + "\n";
+			sig[c.name] = body;
+			pos[c.name] = pos_json(c.src_file, c.line, c.end_line);
+			ext[c.name] = "\"name\": " + jstr(c.name);
+		}
+	};
+	map<string, string> ocs, ocp, oce, ncs, ncp, nce;
+	build_chunks(od, ocs, ocp, oce);
+	build_chunks(nd, ncs, ncp, nce);
+	vector<ChangeItem> chunk_changes = diff_keyed(ocs, ncs, ocp, ncp, oce, nce);
+
+	auto note_places = [](const Document& d, const vector<string>& keys) {
+		vector<Location> out;
+		for (size_t i = 0; i < d.notes.size(); ++i) {
+			const Note& n = d.notes[i];
+			if (!n.name.empty() || !n.id.empty()) out.push_back({keys[i], n.src_file, n.line});
+		}
+		return out;
+	};
+	auto chunk_places = [](const Document& d) {
+		vector<Location> out;
+		for (const Chunk& c : d.chunks) out.push_back({c.name, c.src_file, c.line});
+		return out;
+	};
+	mark_moves(note_places(od, onk), note_places(nd, nnk), ops, nps, next, note_changes);
+	mark_moves(chunk_places(od), chunk_places(nd), ocp, ncp, nce, chunk_changes);
+~@
+
+块体没有动，单是接线也能改变产物。把文件、目录、篇序和作者声明一并列出来。
+
+<< 比较接线与声明 >>= @
+	// 六、接线：file 的实例序列与 dir 的挂载序列，外加书的篇序（如有）。
+	auto build_wiring = [](const Document& d,
+	                       map<string, string>& sig, map<string, string>& pos) {
+		for (const auto& kv : d.files) {
+			const FileNode& f = kv.second;
+			string s;
+			for (const Inst& in : f.body) s += reference_name(in.name, in.ns) + "|";
+			sig[kv.first] = "F:" + s;
+			pos[kv.first] = pos_json(f.src_file, f.line, f.end_line > 0 ? f.end_line : f.line);
+		}
+		for (const auto& kv : d.dirs) {
+			const DirNode& x = kv.second;
+			string s;
+			for (const Mount& m : x.mounts)
+				s += (m.is_dir ? "dir:" : "file:") + m.name + "<" + m.type + ">|";
+			sig["dir:" + kv.first] = "D:" + s;
+			pos["dir:" + kv.first] = pos_json(x.src_file, x.line, x.end_line > 0 ? x.end_line : x.line);
+		}
+		for (const auto& kv : d.field_types) {
+			const auto& v = kv.second;
+			string k = "field " + kv.first;
+			sig[k] = v.label; pos[k] = pos_json(v.file, v.line, v.line);
+		}
+		for (const auto& kv : d.relation_types) {
+			const auto& v = kv.second;
+			string k = "relation " + kv.first;
+			sig[k] = v.label; pos[k] = pos_json(v.file, v.line, v.line);
+		}
+		for (const auto& kv : d.vocab) {
+			const auto& v = kv.second;
+			string k = "vocabulary " + kv.first;
+			sig[k] = v.label; pos[k] = pos_json(v.file, v.line, v.line);
+		}
+		for (const auto& view : d.views) {
+			string k = "view " + view.name;
+			for (const auto& r : view.rules) sig[k] += r.key + " " + r.mode + ";";
+			pos[k] = pos_json(view.file, view.line, view.end_line);
+		}
+		for (const auto& a : d.asserts) {
+			string k = "assert " + reference_name(a.src, a.src_ns) + " " + a.op + " " + reference_name(a.dst, a.dst_ns);
+			sig[k] += std::to_string(a.count) + "|";
+			pos[k] = pos_json(a.file, a.line, a.line);
+		}
+		for (const string& rule : d.review) {
+			sig["review " + rule] = rule;
+			pos["review " + rule] = pos_json(d.main_file, 0, 0);
+		}
+		if (!d.order.empty()) {
+			string s;
+			for (const string& p : d.order) s += p + "|";
+			sig["book:order"] = s;
+			pos["book:order"] = pos_json(d.book.src_file, d.book.line, d.book.spans.empty() ? d.book.line : d.book.spans.back().end);
+		}
+	};
+	map<string, string> ows, owp, nws, nwp;
+	build_wiring(od, ows, owp);
+	build_wiring(nd, nws, nwp);
+	vector<ChangeItem> wire_changes = diff_keyed(ows, nws, owp, nwp, {}, {});
+~@
+
+显式关系有方向，还可能重复。按解析后的两个端点和关系名计数，找到多出或少掉的那一条。
+
+<< 比较显式关系 >>= @
+	// 七、关系：解析后的全名端点 + 关系名；行号只作定位。
+	auto build_rels = [](const Document& d, map<string, vector<int>>& multiset, vector<string>& repr,
+	                     vector<string>& file_of, vector<int>& line_of) {
+		for (const Relation& r : d.relations) {
+			size_t s = relation_end(d, r.src, r.src_ns, r.src_note, r.file);
+			size_t t = relation_end(d, r.dst, r.dst_ns, r.dst_note, r.file);
+			string sk = s == SIZE_MAX ? (r.src_note ? "note?:" : "chunk?:") + r.src
+			                         : (r.src_note ? "note:" + d.notes[s].name : "chunk:" + d.chunks[s].name);
+			string tk = t == SIZE_MAX ? (r.dst_note ? "note?:" : "chunk?:") + r.dst
+			                         : (r.dst_note ? "note:" + d.notes[t].name : "chunk:" + d.chunks[t].name);
+			if (s != SIZE_MAX && r.src_note && d.notes[s].name.empty())
+				sk = !d.notes[s].id.empty() ? "note:^" + d.notes[s].id + "@" + d.notes[s].src_file
+				                           : "note:title:" + d.notes[s].title + "@" + d.notes[s].src_file;
+			if (t != SIZE_MAX && r.dst_note && d.notes[t].name.empty())
+				tk = !d.notes[t].id.empty() ? "note:^" + d.notes[t].id + "@" + d.notes[t].src_file
+				                           : "note:title:" + d.notes[t].title + "@" + d.notes[t].src_file;
+			string key = sk + " -[" + r.rel + "]-> " + tk;
+			multiset[key].push_back(static_cast<int>(repr.size()));
+			repr.push_back(key);
+			file_of.push_back(r.file);
+			line_of.push_back(r.line);
+		}
+	};
+	map<string, vector<int>> orm, nrm;
+	vector<string> orp, nrp, orf, nrf;
+	vector<int> orl, nrl;
+	build_rels(od, orm, orp, orf, orl);
+	build_rels(nd, nrm, nrp, nrf, nrl);
+	vector<ChangeItem> rel_changes;
+	for (const auto& kv : orm) {
+		auto it = nrm.find(kv.first);
+		size_t have = it == nrm.end() ? 0 : it->second.size();
+		for (size_t k = have; k < kv.second.size(); ++k) {
+			int idx = kv.second[k];
+			rel_changes.push_back({"removed", pos_json(orf[idx], orl[idx], orl[idx]), "", "\"rel\": " + jstr(orp[idx]), orp[idx]});
+		}
+	}
+	for (const auto& kv : nrm) {
+		auto it = orm.find(kv.first);
+		size_t have = it == orm.end() ? 0 : it->second.size();
+		for (size_t k = have; k < kv.second.size(); ++k) {
+			int idx = kv.second[k];
+			rel_changes.push_back({"added", "", pos_json(nrf[idx], nrl[idx], nrl[idx]), "\"rel\": " + jstr(nrp[idx]), nrp[idx]});
+		}
+	}
+~@
+
+### 什么时候请人再看一眼
+
+在 `book/menu.nw` 里找 `review`。本书关心的是实现和核对入口。假如把回归测试入口改掉，[[剥缩进]] 一字未动，运行测试的方式却可能已经变了。读者应能从提示找到写下这条关系的地方。
+
+<< 生成复核提示 >>= @
+	// 复核按作者挑选的关系名进行。只报告两个端点的事实，不赋予关系领域含义。
+	vector<string> hints, messages;
+	set<string> emitted;
+	auto hint = [&](const string& type, const string& what, const string& file, int line, const string& fields) {
+		string place = file + ":" + std::to_string(line);
+		if (!emitted.insert(type + place + what).second) return;
+		messages.push_back(place + "  " + what);
+		hints.push_back("{\"type\": " + jstr(type) + ", \"message\": " + jstr(what) +
+		                ", \"position\": " + pos_json(file, line, line) + fields + "}");
+	};
+	for (size_t i = 0; i < od.relations.size(); ++i) {
+		const auto& r = od.relations[i];
+		if (!nd.review.empty() && !nd.review.count(r.rel)) continue;
+		if (orm[orp[i]].size() > nrm[orp[i]].size())
+			hint("relation-removed", "关联消失  " + orp[i], r.file, r.line, ", \"relation\": " + jstr(r.rel));
+		auto check_link = [&](bool reverse) {
+			bool first_note = reverse ? r.dst_note : r.src_note;
+			bool second_note = reverse ? r.src_note : r.dst_note;
+			if (!first_note) return;
+			size_t a = relation_end(od, r.src, r.src_ns, r.src_note, r.file);
+			size_t b = relation_end(od, r.dst, r.dst_ns, r.dst_note, r.file);
+			if (reverse) std::swap(a, b);
+			if (a == SIZE_MAX || b == SIZE_MAX) return;
+			const string& key = onk[a];
+			if (!nns.count(key) || nns.at(key) != ons.at(key)) return;
+			const Note& n = od.notes[a];
+			string target = second_note ? onk[b] : od.chunks[b].name;
+			const auto& before = second_note ? ons : ocs;
+			const auto& after = second_note ? nns : ncs;
+			bool lost = !after.count(target);
+			if (!lost && before.at(target) == after.at(target)) return;
+			string action = lost ? "已移除" : "已改动";
+			string type = second_note ? "linked-note-changed" : lost ? "chunk-removed" : "impl-changed-note-unchanged";
+			hint(type, target + action + "，关联的《" + n.title + "》未改动  [" + r.rel + "]", r.file, r.line,
+			     string(second_note ? ", \"target\": " : ", \"chunk\": ") + jstr(target) +
+			     ", \"note\": " + jstr(n.title) + ", \"note_pos\": " + nps.at(key) +
+			     ", \"relation\": " + jstr(r.rel) + ", \"relation_pos\": " + pos_json(r.file, r.line, r.line));
+		};
+		check_link(false);
+		check_link(true);
+	}
+	// 被删掉的实例边与普通文内引用单独报告，不混入领域关系计数。
+	auto references = [](const Document& d, const vector<string>& keys) {
+		map<string, vector<Location>> found;
+		for (const auto& c : d.chunks) for (const auto& l : c.lines) {
+			if (l.kind != Line::Inst) continue;
+			string k = c.name + " uses " + reference_name(l.name, l.ns);
+			found[k].push_back({k, c.src_file, l.no});
+		}
+		for (const auto& c : d.cites) {
+			if (cite_target(d, c) == SIZE_MAX) continue;
+			string from = c.from_note == SIZE_MAX ? c.file : keys[c.from_note];
+			string k = from + " " + c.kind + " " + c.target_kind + " " + c.target;
+			found[k].push_back({k, c.file, c.line});
+		}
+		return found;
+	};
+	auto new_refs = references(nd, nnk);
+	for (const auto& kv : references(od, onk)) {
+		if (new_refs[kv.first].size() >= kv.second.size()) continue;
+		const auto& loc = kv.second.front();
+		hint("reference-removed", "引用次数减少  " + kv.first, loc.file, loc.line, "");
+	}
+~@
+
+最后，同一组明细决定两份输出。终端给人读，JSON 给脚本读。
+
+<< 输出差异报告 >>= @
+		int pa = 0, pr = 0, pc = 0, na = 0, nr = 0, nc = 0, ca = 0, cr = 0, cc = 0, wa = 0, wr = 0, wc = 0;
+		count_kinds(prose_changes, pa, pr, pc);
+		count_kinds(note_changes, na, nr, nc);
+		count_kinds(chunk_changes, ca, cr, cc);
+		count_kinds(wire_changes, wa, wr, wc);
+		int ha = 0, hr = 0, ra = 0, rr = 0;
+		for (const auto& c : heading_changes) c.kind == "added" ? ++ha : ++hr;
+		for (const auto& c : rel_changes) c.kind == "added" ? ++ra : ++rr;
+		int ea = 0, er = 0;
+		for (const auto& c : essay_changes) c.kind == "added" ? ++ea : ++er;
+		bool identical = essay_changes.empty() && heading_changes.empty() && prose_changes.empty() &&
+		                 note_changes.empty() && chunk_changes.empty() && wire_changes.empty() &&
+		                 rel_changes.empty();
+
+		// 输出各字段对应的数组 JSON。
+		auto arr_of = [](const vector<ChangeItem>& v) { return changes_json(v); };
+		std::ostringstream hints_o;
+		hints_o << "[";
+		for (size_t i = 0; i < hints.size(); ++i) hints_o << (i ? ", " : "") << hints[i];
+		hints_o << "]";
+
+		// 篇目 added/removed 需要 file 键名，统一用对象形。
+		std::ostringstream essays_o;
+		essays_o << "[";
+		for (size_t i = 0; i < essay_changes.size(); ++i) {
+			const ChangeItem& c = essay_changes[i];
+			if (i) essays_o << ", ";
+			if (c.kind == "added") essays_o << "{\"kind\": \"added\", \"file\": " << c.new_pos << "}";
+			else essays_o << "{\"kind\": \"removed\", \"file\": " << c.old_pos << "}";
+		}
+		essays_o << "]";
+
+		auto moved = [](const vector<ChangeItem>& items) {
+			return std::count_if(items.begin(), items.end(), [](const auto& c) { return c.kind == "moved"; });
+		};
+		auto paragraphs = [](const vector<ProseItem>& items) {
+			return std::count_if(items.begin(), items.end(), [](const auto& p) { return !p.level; });
+		};
+		size_t ho = count_han(oh), hn = count_han(nh);
+		size_t so = source_han(olddir, old_files), sn = source_han(newdir, new_files);
+		double source_change = so ? (static_cast<double>(sn) - so) * 100 / so : 0;
+		double change = ho ? (static_cast<double>(hn) - ho) * 100 / ho : 0;
+		std::ostringstream out;
+		if (text) {
+			out << "二级标题 " << h2o << " → " << h2n << "    散文段落 " << paragraphs(oh)
+			    << " → " << paragraphs(nh) << "    散文与标题汉字 " << ho << " → " << hn;
+			out.precision(4);
+			if (ho) out << " (" << change << "%)";
+			out << "\n原稿汉字（含围栏与程序） " << so << " → " << sn;
+			if (so) out << " (" << source_change << "%)";
+			out << "\n";
+			map<string, string> names;
+			for (const auto* rows : {&oh, &nh}) for (const auto& p : *rows)
+				names[pos_json(p.file,p.line,p.end)] = p.text;
+			auto where = [](const string& p) {
+				if (p.empty() || p.front() != '{') return p;
+				auto end = p.rfind(", \"end\": "), line = p.rfind(", \"line\": ");
+				return p.substr(10, line - 11) + ":" + p.substr(line + 10, end - line - 10);
+			};
+			auto group = [&](const string& title, const vector<ChangeItem>& v) {
+				if (v.empty()) return;
+				int adds = 0, removes = 0, edits = 0;
+				count_kinds(v, adds, removes, edits);
+				out << "\n" << title << "  +" << adds << " / -" << removes << " / 改 " << edits
+				    << " / 移 " << moved(v) << "\n";
+				for (const auto& item : v) {
+					string label = item.label;
+					if (label.empty()) label = names[item.new_pos.empty() ? item.old_pos : item.new_pos];
+					size_t n = std::min(label.find('\n'), size_t(105));
+					if (label.size() > n) {
+						while (n && (label[n] & 192) == 128) --n;
+						label.resize(n); label += "…";
+					}
+					out << "  " << (item.kind == "added" ? "+" : item.kind == "removed" ? "-" :
+					               item.kind == "moved" ? "移" : "改") << " " << where(item.old_pos);
+					if (!item.old_pos.empty() && !item.new_pos.empty()) out << " → ";
+					out << where(item.new_pos) << "  " << label << "\n";
+				}
+			};
+			group("篇目", essay_changes); group("标题", heading_changes); group("段落", prose_changes);
+			group("知识块", note_changes); group("程序块", chunk_changes); group("接线与声明", wire_changes);
+			group("关系", rel_changes);
+			if (!messages.empty()) out << "\n复核提示 (" << messages.size() << ")\n";
+			for (const auto& message : messages) out << "  " << message << "\n";
+			if (identical) out << "结构无变化\n";
+			return out.str();
+		}
+		out << "{\n  \"identical\": " << (identical ? "true" : "false") << ",\n";
+		out << "  \"essays\": " << essays_o.str() << ",\n";
+		out << "  \"headings\": " << arr_of(heading_changes) << ",\n";
+		out << "  \"prose\": " << arr_of(prose_changes) << ",\n";
+		out << "  \"notes\": " << arr_of(note_changes) << ",\n";
+		out << "  \"chunks\": " << arr_of(chunk_changes) << ",\n";
+		out << "  \"wiring\": " << arr_of(wire_changes) << ",\n";
+		out << "  \"relations\": " << arr_of(rel_changes) << ",\n";
+		out << "  \"review_hints\": " << hints_o.str() << ",\n";
+		out << "  \"summary\": {"
+		    << "\"essays_added\": " << ea << ", \"essays_removed\": " << er
+		    << ", \"headings_added\": " << ha << ", \"headings_removed\": " << hr
+		    << ", \"h2_old\": " << h2o << ", \"h2_new\": " << h2n
+		    << ", \"prose_old\": " << paragraphs(oh) << ", \"prose_new\": " << paragraphs(nh)
+		    << ", \"han_old\": " << ho << ", \"han_new\": " << hn << ", \"han_change_percent\": ";
+		if (ho) out << change; else out << "null";
+		out << ", \"source_han_old\": " << so << ", \"source_han_new\": " << sn
+		    << ", \"source_han_change_percent\": ";
+		if (so) out << source_change; else out << "null";
+		out << ", \"notes_moved\": " << moved(note_changes) << ", \"chunks_moved\": " << moved(chunk_changes)
+		    << ", \"prose_moved\": " << moved(prose_changes)
+		    << ", \"prose_added\": " << pa << ", \"prose_removed\": " << pr << ", \"prose_changed\": " << pc
+		    << ", \"notes_added\": " << na << ", \"notes_removed\": " << nr << ", \"notes_changed\": " << nc
+		    << ", \"chunks_added\": " << ca << ", \"chunks_removed\": " << cr << ", \"chunks_changed\": " << cc
+		    << ", \"wiring_added\": " << wa << ", \"wiring_removed\": " << wr << ", \"wiring_changed\": " << wc
+		    << ", \"relations_added\": " << ra << ", \"relations_removed\": " << rr
+		    << ", \"review_hints\": " << hints.size() << "},\n";
+		out << "  \"h2\": {\"old\": " << h2o << ", \"new\": " << h2n << "}\n}\n";
+		return out.str();
+~@
+
 << tangle 的尾 >>= @
 	}  // namespace nw
 ~@
 
-## 八、不做什么
+## 九、不做什么
 
 v2 的 `tangle` 里有两件事，v3 一件都不做：
 

@@ -87,7 +87,7 @@ make crosscheck
 
 `crosscheck` 通过的那一刻叫定点：两个实现对同一份源给出同一棵树。定点不是永久状态，改一次语法就要重新打一次。
 
-`check` 与 `test` 分工不同。`make check` 读的是书，跑的是 `nw tangle --check`：重复实现、未实现的引用、挂载冲突、书与部对不上，错在源里，而且一个字节都不写。`make test` 先用五十一个小用例检查破点。片段另配一本书收它，所以顺序规则也在用例里。接着用编译出来的 `nw` 跑八项集成测试。其中一项直接从第二章《两张纸，一个程序》取出两篇原稿，生成 C 程序，编译、运行，再核对网页上的跨篇链接。前者查这一版的书是否自洽，后者还要看读者照着书写，能否跑出书里说的结果。
+`check` 与 `test` 分工不同。`make check` 读的是书，跑的是 `nw tangle --check`：重复实现、未实现的引用、挂载冲突、书与部对不上，错在源里，而且一个字节都不写。`make test` 先用七十八个小用例检查破点。片段另配一本书收它，所以顺序规则也在用例里。接着用编译出来的 `nw` 跑十九项集成测试，其中知识切片、命名空间与 Callout、词汇与关系、结构断言、`file +=` 与 `verifies`、四反例与六篇小样本 `diff`、连写糖的编辑器语义分词各有独立用例；`serve` 的静态映射（目录兜底页、`no-store`、越界拦截、端口占用提示）与 `watch` 的一条命令预览（自动重渲染、写坏源保旧页并恢复、删篇清旧页、`-o .` 不删源）也各有独立用例。其中一项直接从第二章《两张纸，一个程序》取出两篇原稿，生成 C 程序，编译、运行，再核对网页上的跨篇链接。前者查这一版的书是否自洽，后者还要看读者照着书写，能否跑出书里说的结果。
 
 ## 六、篇的路径里有空格
 
@@ -168,9 +168,7 @@ make crosscheck
 	check: $(NW)
 		@$(NW) tangle --check $(SRC)
 
-	test: $(NW)
-		python3 test_bootstrap.py
-		python3 tests/integration.py
+	<< 运行回归测试 >>
 
 	web: $(NW)
 		@$(NW) weave -o weave $(SRC)
@@ -180,8 +178,10 @@ make crosscheck
 	md: $(NW)
 		@$(NW) weave --markdown -o weave-md $(SRC)
 
-	serve: web
-		@$(NW) serve -p $(PORT) weave
+	# 一条命令起预览：watch 先整站 weave 到 weave/，再守 http://localhost:$(PORT)/；
+	# 传 book/ 目录而不是 $(SRC) 清单，新加一篇 .nw 也会自动纳入监视与重渲染。
+	serve: $(NW)
+		@$(NW) watch -p $(PORT) -o weave book
 
 	# npm 的源因机器而异：国内镜像、公司私服、代理都算。这里不替人挑一个，
 	# 要换就在命令行上给：make deps NPMFLAGS=--registry=https://registry.npmmirror.com
@@ -252,6 +252,24 @@ make crosscheck
 
 也没有 `distclean`：`clean` 之后一条命令就能重建全部，再分一档只是把同一个动作起两个名字。
 
+### 一次回归从哪里进来
+
+[[ 运行回归测试 ]]<check> @
+area 构建;
+status 已接入;
+从 *[[剥缩进]] 可以追到测试入口。在 `tests/integration.py` 里，`test_mixed_indent` 把 [[3-parse#^third-char|第三个字符]] 换回真正的空格和制表符，分别交给 Python 和自举后的 `nw`。比较的是落盘字节，屏幕上的制表位宽度不会影响结论。
+
+- [x] 对同一份源调用两套综合器
+- [x] 按字节比较包含制表符的产物
+~@ -> << 运行回归测试 >>= @
+	test: $(NW)
+		python3 test_bootstrap.py
+		python3 tests/integration.py
+~@
+
+[[ 剥缩进 ]] verifies << 运行回归测试 >>;
+assert << 构建 >> uses << 运行回归测试 >> exactly 1;
+
 ## 七、`deps` / `ext` / `vsix` 讲的是插件，不是工具
 
 这三条目标装的是附录 C 那个编辑器插件，和 `nw` 二进制无关：`install` 复制的是一份 `nw`，`ext` 软链的是插件目录，而插件目录名还得是 `<publisher>.<name>-<version>`，那不是默认值，是 VS Code 的规矩。
@@ -275,7 +293,7 @@ make crosscheck
 git clone <repo> && cd neoweb
 make            # 转发层铺出 tangle/，再编译出 tangle/build/nw
 make web        # 铺出 weave/ 那本书
-make serve      # 本地预览（端口被占就 make serve PORT=8081）
+make serve      # 一条命令：渲染整站并起到 http://localhost:8080/，改 .nw 自动重渲染（换端口 PORT=8081）
 make crosscheck # 两个实现是否还一致
 ```
 

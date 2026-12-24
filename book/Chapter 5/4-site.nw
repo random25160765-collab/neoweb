@@ -44,6 +44,32 @@
 		}
 		for (const auto& kv : doc.files)
 			for (const Inst& in : kv.second.body) count(in.name, in.ns, in.file, in.line);
+
+		// 知识侧的四张表：note 锚点、指向 note/chunk 的正文引用、note↔chunk 的显式关系。
+		ctx.here = here;
+		for (size_t i = 0; i < doc.notes.size(); ++i) {
+			const Note& n = doc.notes[i];
+			if (!listed.count(n.src_file)) continue;   // 未收录篇不产页，不链过去
+			string anchor = "#n-" + std::to_string(i);
+			ctx.note_href[i] = slug(n.src_file) == here ? anchor : slug(n.src_file) + ".html" + anchor;
+		}
+		for (size_t i = 0; i < doc.cites.size(); ++i) {
+			const Cite& c = doc.cites[i];
+			size_t tgt = cite_target(doc, c);
+			if (tgt == SIZE_MAX) continue;
+			if (c.target_kind == "note") ctx.note_cites[tgt].push_back(i);
+			else ctx.chunk_cites[tgt].push_back(i);
+		}
+		for (const Relation& r : doc.relations) {
+			string rl = r.rel == "->" ? "解释 / 关联" : r.rel;
+			auto rt = doc.relation_types.find(r.rel);
+			if (rt != doc.relation_types.end()) rl = rt->second.label;
+			if (r.src_note && !r.dst_note) {
+				size_t s = relation_end(doc, r.src, r.src_ns, true, r.file);
+				size_t d = relation_end(doc, r.dst, r.dst_ns, false, r.file);
+				if (s != SIZE_MAX && d != SIZE_MAX) ctx.chunk_in[d].push_back({s, rl});
+			}
+		}
 		return ctx;
 	}
 ~@
@@ -138,6 +164,84 @@
 		}
 	}
 
+	// 清单格式与领域无关。没有声明索引的旧稿，按原稿里确实有清单的类型分组。
+	bool check_item(const string& t) {
+		return (has_prefix(t, "- [") || has_prefix(t, "* [")) && t.size() >= 5 &&
+		       t[4] == ']' && (t[3] == 'x' || t[3] == 'X' || t[3] == ' ');
+	}
+
+	map<string, string> catalogs_of(const Document& doc) {
+		set<string> requested;
+		for (const auto& view : doc.views)
+			for (const auto& rule : view.rules)
+				if (rule.mode == "index") requested.insert(rule.key);
+		map<string, string> labels;
+		for (size_t i = 0; i < doc.notes.size(); ++i) {
+			const string& type = doc.notes[i].type;
+			if (requested.empty()) {
+				auto body = note_body(doc, i);
+				if (std::none_of(body.begin(), body.end(), [](const string& s) { return check_item(trim(s)); })) continue;
+			} else if (!requested.count(type)) continue;
+			labels[type] = doc.vocab.count(type) ? doc.vocab.at(type).label : type;
+		}
+		return labels;
+	}
+	// 作者在 view 中声明索引，条目、清单和字段都来自原稿。
+	string catalog_html(const Document& doc, const Ctx& ctx, const string& type) {
+		vector<size_t> tasks;
+		for (size_t i = 0; i < doc.notes.size(); ++i)
+			if (doc.notes[i].type == type) tasks.push_back(i);
+		if (tasks.empty()) return string();
+		size_t open_n = 0, unknown = 0;
+		vector<string> rows;
+		for (size_t idx : tasks) {
+			const Note& n = doc.notes[idx];
+			vector<string> body = note_body(doc, idx);
+			vector<string> checks;
+			int ncheck = 0, ndone = 0;
+			for (const string& raw : body) {
+				string t = trim(raw);
+				if (!check_item(t)) continue;
+				bool done = t.size() > 4 && (t[3] == 'x' || t[3] == 'X');
+				++ncheck;
+				if (done) ++ndone;
+				string label = t.size() > 5 ? trim(t.substr(5)) : string();
+				checks.push_back((done ? "[x] " : "[ ] ") + label);
+			}
+			bool all_done = ncheck > 0 && ncheck == ndone;
+			if (!ncheck) ++unknown;
+			else if (!all_done) ++open_n;
+			auto h = ctx.note_href.find(idx);
+			string href = h != ctx.note_href.end() ? h->second : "";
+			std::ostringstream item;
+			item << "<li class=\"task-item\" data-task-done=\"" << (!ncheck ? "unknown" : all_done ? "1" : "0") << "\">"
+			     << "<div class=\"task-item-head\"><span class=\"task-state\">" << (!ncheck ? "" : all_done ? "[x]" : "[ ]")
+			     << "</span> <strong>" << html_escape(n.title) << "</strong></div>" << note_fields(doc, n);
+			item << note_records(doc, idx);
+			for (const string& c : checks)
+				item << "<div class=\"task-check\">" << html_escape(c) << "</div>";
+			item << "<div class=\"task-meta\">";
+			if (!href.empty())
+				item << "<a href=\"" << html_escape(href) << "\">出处与反查：第 " << n.line << " 行 ↗</a>";
+			auto nc = ctx.note_cites.find(idx);
+			size_t nback = nc == ctx.note_cites.end() ? 0 : nc->second.size();
+			item << "<span>正文引用 " << nback << " 处</span></div></li>";
+			rows.push_back(item.str());
+		}
+		std::ostringstream out;
+		string label = doc.vocab.count(type) ? doc.vocab.at(type).label : type;
+		out << "<section id=\"" << html_escape(type) << "-list\" class=\"task-panel\"><div class=\"task-panel-head\"><div><h2>"
+		    << html_escape(label) << "</h2><p class=\"lead\">共 " << tasks.size() << " 条";
+		if (unknown < tasks.size()) out << " · 清单未完成 " << open_n << " 条 · 无清单 " << unknown << " 条";
+		out << "</p></div>";
+		if (unknown < tasks.size()) out << "<button type=\"button\" class=\"task-filter\" hidden aria-pressed=\"false\">只看未完成</button>";
+		out << "</div>"
+		    << "<ul class=\"task-list\">";
+		for (const string& r : rows) out << r;
+		out << "</ul></section>";
+		return out.str();
+	}
+
 	string index_html(const Document& doc, const Book& book) {
 		std::ostringstream out;
 		string intro;
@@ -164,15 +268,25 @@
 		out << "</div></div><div class=\"inventory\"><h2>书中索引</h2>"
 		    << "<a href=\"#chapters\" id=\"essay-count\"><span>篇章</span>" << n << "</a>"
 		    << "<a href=\"tree.html#ns\"><span>代码块</span>" << doc.chunks.size() << "</a>"
-		    << "<a href=\"source.html\"><span>产物文件</span>" << file_paths(doc).size() << "</a>"
-		    << "<a class=\"jump\" href=\"graph.html\">探索引用关系 <span>↗</span></a></div></section>";
+		    << "<a href=\"source.html\"><span>产物文件</span>" << file_paths(doc).size() << "</a>";
+		auto catalogs = catalogs_of(doc);
+		for (const auto& kv : catalogs)
+			out << "<a href=\"catalog." << kv.first << ".html\"><span>" << html_escape(kv.second)
+			    << "</span>索引 ↗</a>";
+		out << "<a class=\"jump\" href=\"graph.html\">探索引用关系 <span>↗</span></a></div></section>";
+		Ctx ctx = make_ctx(doc, book, "index");
+		for (const auto& kv : catalogs) out << catalog_html(doc, ctx, kv.first);
+		out << "<p class=\"test-status\">测试记录 · ";
+		if (doc.results.empty()) out << "未提供";
+		else out << (doc.revision.empty() ? "未指定当前版本" : "当前版本 " + html_escape(doc.revision));
+		out << "。清单勾选和关联均不表示测试已通过。</p>";
 		return out.str();
 	}
 ~@
 
 ## 五、一页
 
-现在是正题：把一条 `Piece` 序列走完，三种片各走各的出口：散文交 `md_html`，块交 `chunk_html`，接线交 `wire_html`，序号只给块加。
+现在是正题：把一条 `Piece` 序列走完，四种片各走各的出口：散文交带引用回填的 `md_html_cites`，实现块交 `chunk_html`（下面带解释来源与引用反查），接线交 `wire_html`，知识卡交 `note_html`（正文只在这里出现一次，下面列显式关系与反查）。序号只给实现块加，知识卡的锚点用 `n-<notes 下标>`，天然和实现卡的 `c-<序号>` 分开。
 
 << 一页 >>= @
 	// 一页 = 一条 Piece 序列走到底。序号在这里数：块在篇内的定义次序。
@@ -180,6 +294,13 @@
 		string here = slug(src);
 		Ctx ctx = make_ctx(doc, book, here);
 		std::ostringstream body;
+		{
+			body << "<div class=\"view-bar\" hidden><label>阅读视图 <select class=\"view-select\" aria-label=\"阅读视图\">"
+			        "<option value=\"\">完整原稿</option>";
+			for (size_t i = 0; i < doc.views.size(); ++i)
+				body << "<option value=\"" << i << "\">" << html_escape(doc.views[i].name) << "</option>";
+			body << "</select></label><details class=\"preferences\"><summary>按类型调整</summary></details></div>\n";
+		}
 		size_t seq = 0;
 		for (const Piece& p : read_source(doc, src)) {
 			if (p.kind == Piece::Chunk) {
@@ -187,8 +308,10 @@
 				body << chunk_html(doc, ctx, p.idx, seq);
 			} else if (p.kind == Piece::Wire) {
 				body << wire_html(doc, ctx, p);
+			} else if (p.kind == Piece::Note) {
+				body << note_html(doc, ctx, p.idx);
 			} else {
-				body << md_html(p.lines);
+				body << md_html_cites(doc, ctx, p.lines, p.first, SIZE_MAX, src);
 			}
 		}
 		body << pager_html(book, here);
@@ -196,7 +319,7 @@
 	}
 ~@
 
-就这么十几行。前几篇铺的东西在这里各就各位，这是把功能拆成部件的回报：接起来的时候不必再想什么。
+这一层只走一次原稿顺序。读者折起一段，仍能通过该段原有的地址找到它。索引从同一份记录再走一遍，只摘出字段、勾选项和出处。
 
 ## 六、两棵树
 
@@ -418,6 +541,11 @@
 		for (const string& src : book.order)
 			save(slug(src), enhance_page(page_html(doc, book, src), vendor));
 		save("index", page_shell(book.title, "", index_html(doc, book), "home"));
+		auto catalogs = catalogs_of(doc);
+		Ctx ctx = make_ctx(doc, book, "");
+		for (const auto& kv : catalogs)
+			save("catalog." + kv.first, page_shell(kv.second, "",
+			     "<p><a href=\"index.html\">← 目录</a></p>" + catalog_html(doc, ctx, kv.first), "home"));
 		save("tree", page_shell("结构", "", tree_html(doc, book), "tree"));
 		for (const string& view : {string("source"), string("graph")})
 			save(view, page_shell(view == "source" ? "源码" : "引用", "",
@@ -494,6 +622,69 @@
 				out << json_str(e.where());
 			}
 			out << "],\n";
+		}
+		// 新增独立键，不动 pages/chunks/files 的原数组形状。
+		out << "], notes:[\n";
+		for (size_t i = 0; i < doc.notes.size(); ++i) {
+			const Note& n = doc.notes[i];
+			string label = n.type;
+			auto v = doc.vocab.find(n.type);
+			if (v != doc.vocab.end()) label = v->second.label;
+			string url = slug(n.src_file) + ".html#n-" + std::to_string(i);
+			string text = join_lines(note_body(doc, i));
+			out << "[" << json_str(n.name) << "," << json_str(n.title) << "," << json_str(n.type) << ","
+			    << json_str(label) << "," << json_str(url) << "," << json_str(text) << ","
+			    << json_str(n.src_file) << "," << n.line << "," << json_str(n.id) << ",[";
+			for (const auto& kv : n.fields)
+				out << "[" << json_str(kv.first) << "," << json_str(kv.second) << "],";
+			out << "]],\n";
+		}
+		out << "], title:" << json_str(book.title) << ", fields:[";
+		for (const auto& kv : doc.field_types)
+			out << "[" << json_str(kv.first) << "," << json_str(kv.second.label) << "],";
+		out << "], passages:[\n";
+		for (const string& src : book.order) {
+			for (const Piece& p : read_source(doc, src)) {
+				if (p.kind != Piece::Prose) continue;
+				cmark_node* tree = md_tree(p.lines);
+				for (cmark_node* n = cmark_node_first_child(tree); n; n = cmark_node_next(n)) {
+					int start = cmark_node_get_start_line(n), end = cmark_node_get_end_line(n);
+					string text;
+					for (int i = start; i > 0 && i <= end && i <= static_cast<int>(p.lines.size()); ++i)
+						text += p.lines[i - 1] + "\n";
+					out << "[" << json_str(slug(src) + ".html#p-" + std::to_string(p.first + start - 1))
+					    << "," << json_str(trim(text)) << "],\n";
+				}
+				cmark_node_free(tree);
+			}
+		}
+		// 编号的前段沿用 chunk 下标，后段按知识块在文档中的顺序接上。
+		out << "], edges:[\n";
+		auto node = [&](size_t i, bool note) { return note ? i + doc.chunks.size() : i; };
+		for (const Relation& r : doc.relations) {
+			size_t a = relation_end(doc, r.src, r.src_ns, r.src_note, r.file);
+			size_t b = relation_end(doc, r.dst, r.dst_ns, r.dst_note, r.file);
+			if (a == SIZE_MAX || b == SIZE_MAX) continue;
+			string label = doc.relation_types.count(r.rel) ? doc.relation_types.at(r.rel).label : r.rel;
+			out << "[" << node(a, r.src_note) << "," << node(b, r.dst_note) << "," << json_str(label) << "],\n";
+		}
+		for (size_t k = 0; k < doc.cites.size(); ++k) {
+			const Cite& c = doc.cites[k];
+			size_t dst = cite_target(doc, c);
+			if (dst == SIZE_MAX) continue;
+			string from = c.from_note == SIZE_MAX ? "-1" : std::to_string(node(c.from_note, true));
+			out << "[" << from << "," << node(dst, c.target_kind == "note") << ","
+			    << json_str(c.kind == "soft" ? "提及" : c.kind == "block" ? "块引用" : "引用") << ","
+			    << json_str(cite_href(ctx, c, k)) << "],\n";
+		}
+		out << "], views:[\n";
+		for (size_t i = 0; i < doc.views.size(); ++i) {
+			const ViewDef& v = doc.views[i];
+			out << "[" << json_str(v.name) << ",[";
+			for (size_t k = 0; k < v.rules.size(); ++k)
+				out << (k ? ", " : "") << "[" << json_str(v.rules[k].key) << ","
+				    << json_str(v.rules[k].mode) << "]";
+			out << "]],\n";
 		}
 		out << "]};\n";
 		return out.str();

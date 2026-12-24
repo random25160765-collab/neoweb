@@ -13,14 +13,17 @@ file<cpp> parse @
 	<< 命名空间前缀 >>
 	<< 解析器状态 >>
 	<< 结构层的小工具 >>
+	<< 知识语法工具 >>
 	<< 追加 >>
 	<< 结构层 >>
+	<< 知识声明 >>
 	<< file 体 >>
 	<< 清单体 >>
 	<< chunk 体 >>
 	<< 剥缩进 >>
 	<< 入栈出栈 >>
 	<< 入口 >>
+	<< 知识查询 >>
 	<< 合并多篇 >>
 	<< ast >>
 ~@
@@ -194,9 +197,10 @@ file<cpp> parse @
 
 << 解析器状态 >>= @
 	struct Frame {
-		char kind;     // 'd' dir / 'f' file / 'c' chunk / 'p' part / 'b' book
-		string name;   // dir 名 / file 键 / chunk 全名 / part 名 / book 名
+		char kind;     // 'd' dir / 'f' file / 'c' chunk / 'p' part / 'b' book / 'n' note
+		string name;   // dir 名 / file 键 / chunk 全名 / note 全名
 		int line = 0;  // 体从哪一行开始：闭合时记一段 span
+		size_t idx = 0;  // note：notes 下标（匿名知识块也按下标回写）
 	};
 
 	struct Parser {
@@ -213,7 +217,14 @@ file<cpp> parse @
 		void struct_line(size_t no, const string& raw);
 		void file_line(size_t no, const string& raw);
 		void chunk_line(size_t no, const string& raw);
+		void note_line(size_t no, const string& raw);
 		void list_body(size_t no, const string& raw);   // book/part 体：只收 part / essay / name
+		void open_note(size_t no, const string& name, const string& type, const string& syntax);
+		void open_chunk(size_t no, const string& name);
+		void scan_cites(size_t no, const string& raw, size_t from_note);
+		bool try_callout(size_t no, const string& raw);
+		void parse_relation_line(size_t no, const string& t);
+		void parse_assert_line(size_t no, const string& t);
 		void open_dir(size_t no, const string& head, bool append);
 		void open_file(size_t no, const string& head, bool append);
 		void open_book(size_t no, const string& head, bool append);
@@ -231,6 +242,7 @@ file<cpp> parse @
 
 		Frame& top() { return stack.back(); }
 		bool in_chunk() const { return !stack.empty() && stack.back().kind == 'c'; }
+		bool in_note() const { return !stack.empty() && stack.back().kind == 'n'; }
 		bool in_file() const { return !stack.empty() && stack.back().kind == 'f'; }
 		bool in_dir() const { return !stack.empty() && stack.back().kind == 'd'; }
 		bool in_list() const { return !stack.empty() && (stack.back().kind == 'b' || stack.back().kind == 'p'); }
@@ -429,7 +441,7 @@ file<cpp> parse @
 
 认形状有先后，因为两种行长得太像。挂载（`dir X;` / `file<t> X;`）与追加糖（`dir X += dir Y;`）都以分号收场；糖若让挂载先认，`+=` 会连同右边的目标一起被当成名字吃掉，`dir top += file<md> NOTES;` 于是成了挂载一个叫 `top += file<md> NOTES` 的目录；若这行还在文档层，先撞上的则是挂载必须写在某个 dir 体内。
 
-所以顺序是：命名空间、追加糖、挂载、定义与 `+= @`、chunk 头、散文。糖排在挂载前面不是偏好，是这里唯一的解法：两种行都以分号收场，先认哪个决定了 `+=` 算不算名字的一部分。
+所以顺序是：命名空间、追加糖、挂载、定义与 `+= @`、chunk 头、文档层的知识声明（note、Callout、词汇、视图、关系、断言），剩下的才算散文。糖排在挂载前面不是偏好，是这里唯一的解法：两种行都以分号收场，先认哪个决定了 `+=` 算不算名字的一部分。散文不再整行略过：`scan_cites` 把其中的 `[[…]]` 与 `<<…>>` 连同文件、行号、字节列记进引用表，跳过硬代码围栏、行内反引号与 `%%` 注释。
 
 << 结构层 >>= @
 	void Parser::struct_line(size_t no, const string& raw) {
@@ -511,28 +523,368 @@ file<cpp> parse @
 		// << X >>= @
 		string name;
 		if (chunk_head(t, name)) {
-			if (in_file()) throw Error(file, no, "file 体内不能定义 chunk");
-			string full = has_sep(name) ? name : join_ns(ns, name);
-			if (doc.index.count(full)) throw Error(file, no, "chunk 重复实现：" + full);
-			size_t idx = doc.chunks.size();
-			Chunk c;
-			c.name = full;
-			c.src_file = file;
-			c.line = static_cast<int>(no);
-			doc.chunks.push_back(c);
-			doc.index[full] = idx;
-			stack.push_back({'c', full, static_cast<int>(no)});
+			open_chunk(no, name);
 			return;
 		}
 
-		// 其余是散文
+		// 知识块、Callout、词汇、视图、关系、断言：只在文档层（!! 命名空间内也算）识别。
+		if (stack.empty()) {
+			if (try_callout(no, raw)) return;
+			string nn, ntype;
+			if (note_head(t, ntype, nn)) { open_note(no, nn, ntype, "native"); return; }
+			string kwrest;
+			if (after_kw(t, "vocabulary", kwrest) && !kwrest.empty() && kwrest.back() == '@') {
+				string vname = trim(kwrest.substr(0, kwrest.size() - 1));
+				if (vname.empty()) throw Error(file, no, "vocabulary 需要名字");
+				size_t open_i = i;
+				size_t j = open_i + 1;
+				while (j < lines.size() && trim(strip_comment(lines[j])) != "~@") ++j;
+				if (j >= lines.size()) throw Error(file, no, "vocabulary 没有闭合（缺 ~@）");
+				for (size_t k = open_i + 1; k < j; ++k) {
+					string s = trim(strip_comment(lines[k]));
+					if (s.empty()) continue;
+					if (s.back() != ';') throw Error(file, k + 1, "词汇项以分号结尾：" + s);
+					string body = trim(s.substr(0, s.size() - 1));
+					size_t sp = body.find_first_of(" \t");
+					string key = sp == string::npos ? body : body.substr(0, sp);
+					string label = sp == string::npos ? string() : trim(body.substr(sp));
+					if (!ident_key(key)) throw Error(file, k + 1, "知识类型标识符写法不对：" + key);
+					if (doc.vocab.count(key))
+						throw Error(file, k + 1, "知识类型重复声明：" + key + "（先见于 " +
+						            doc.vocab[key].file + ":" + std::to_string(doc.vocab[key].line) + "）");
+					doc.vocab[key] = VocabItem{key, label.empty() ? key : label, file, static_cast<int>(k + 1)};
+				}
+				i = j;
+				doc.scope_marks.push_back({file, static_cast<int>(no), static_cast<int>(j + 1)});
+				return;
+			}
+			if (after_kw(t, "view", kwrest) && !kwrest.empty() && kwrest.back() == '@') {
+				string vname = trim(kwrest.substr(0, kwrest.size() - 1));
+				if (vname.empty()) throw Error(file, no, "view 需要名字");
+				ViewDef vd;
+				vd.name = vname;
+				vd.file = file;
+				vd.line = static_cast<int>(no);
+				size_t open_i = i;
+				size_t j = open_i + 1;
+				while (j < lines.size() && trim(strip_comment(lines[j])) != "~@") ++j;
+				if (j >= lines.size()) throw Error(file, no, "view 没有闭合（缺 ~@）");
+				for (size_t k = open_i + 1; k < j; ++k) {
+					string s = trim(strip_comment(lines[k]));
+					if (s.empty()) continue;
+					if (s.back() != ';') throw Error(file, k + 1, "视图项以分号结尾：" + s);
+					string body = trim(s.substr(0, s.size() - 1));
+					size_t sp = body.find_first_of(" \t");
+					string key = sp == string::npos ? body : body.substr(0, sp);
+					string mode = sp == string::npos ? string() : trim(body.substr(sp));
+					if (!ident_key(key) || (mode != "show" && mode != "fold" && mode != "summary" && mode != "index"))
+						throw Error(file, k + 1, "视图项应为 <类型> show、fold、summary 或 index：" + s);
+					for (const auto& r : vd.rules)
+						if (r.key == key && (r.mode == "index") == (mode == "index")) throw Error(file, k + 1, "视图里重复出现：" + key);
+					vd.rules.push_back({key, mode});
+				}
+				vd.end_line = static_cast<int>(j + 1);
+				doc.views.push_back(vd);
+				i = j;
+				doc.scope_marks.push_back({file, static_cast<int>(no), static_cast<int>(j + 1)});
+				return;
+			}
+			if (after_kw(t, "relation", kwrest) && t.back() == ';') {
+				string body = trim(kwrest.substr(0, kwrest.size() - 1));
+				size_t sp = body.find_first_of(" \t");
+				string key = sp == string::npos ? body : body.substr(0, sp);
+				string label = sp == string::npos ? string() : trim(body.substr(sp));
+				if (!ident_key(key)) throw Error(file, no, "关系标识符写法不对：" + key);
+				if (doc.relation_types.count(key))
+					throw Error(file, no, "关系重复声明：" + key + "（先见于 " +
+					            doc.relation_types[key].file + ":" + std::to_string(doc.relation_types[key].line) + "）");
+				doc.relation_types[key] = VocabItem{key, label.empty() ? key : label, file, static_cast<int>(no)};
+				doc.scope_marks.push_back({file, static_cast<int>(no), static_cast<int>(no)});
+				return;
+			}
+			if (after_kw(t, "review", kwrest) && t.back() == ';') {
+			string key = trim(kwrest.substr(0, kwrest.size() - 1));
+			if (key != "->" && !ident_key(key)) throw Error(file, no, "review 需要一个关系名");
+			doc.review.insert(key);
+			doc.scope_marks.push_back({file, static_cast<int>(no), static_cast<int>(no)});
+			return;
+		}
+		if (after_kw(t, "field", kwrest) && t.back() == ';') {
+				string body = trim(kwrest.substr(0, kwrest.size() - 1));
+				size_t sp = body.find_first_of(" \t");
+				string key = sp == string::npos ? body : body.substr(0, sp);
+				string label = sp == string::npos ? string() : trim(body.substr(sp));
+				if (!ident_key(key)) throw Error(file, no, "字段标识符写法不对：" + key);
+				if (doc.field_types.count(key))
+					throw Error(file, no, "字段重复声明：" + key + "（先见于 " +
+					            doc.field_types[key].file + ":" + std::to_string(doc.field_types[key].line) + "）");
+				doc.field_types[key] = VocabItem{key, label.empty() ? key : label, file, static_cast<int>(no)};
+				doc.scope_marks.push_back({file, static_cast<int>(no), static_cast<int>(no)});
+				return;
+			}
+			if (has_prefix(t, "assert ") && t.back() == ';') { parse_assert_line(no, t); return; }
+			if ((has_prefix(t, "[[") || has_prefix(t, "<<")) && t.back() == ';') {
+				parse_relation_line(no, t);
+				return;
+			}
+		}
+
+		// 其余是散文：散文里的 [[…]] 与 <<…>> 记引用坐标，不当结构行。
+		if (stack.empty()) scan_cites(no, raw, SIZE_MAX);
+	}
+~@
+
+<< 知识声明 >>= @
+	void Parser::open_note(size_t no, const string& name, const string& type, const string& syntax) {
+		string full = name.empty() ? string() : full_in_ns(name, ns);
+		if (!full.empty() && doc.note_index.count(full)) {
+			const Note& prev = doc.notes[doc.note_index[full]];
+			throw Error(file, no, "note 重名：" + full + "（先定义于 " + prev.src_file + ":" +
+			            std::to_string(prev.line) + "）");
+		}
+		Note n;
+		n.name = full;
+		size_t sep = name.rfind("::");
+		string short_name = name.empty() ? type : (sep == string::npos ? name : name.substr(sep + 2));
+		n.title = short_name;
+		n.type = type;
+		n.syntax = syntax;
+		n.src_file = file;
+		n.line = static_cast<int>(no);
+		size_t idx = doc.notes.size();
+		doc.notes.push_back(n);
+		if (!full.empty()) doc.note_index[full] = idx;
+		stack.push_back({'n', full, static_cast<int>(no), idx});
+	}
+
+	void Parser::open_chunk(size_t no, const string& name) {
+		if (in_file()) throw Error(file, no, "file 体内不能定义 chunk");
+		string full = full_in_ns(name, ns);
+		if (doc.index.count(full)) throw Error(file, no, "chunk 重复实现：" + full);
+		size_t idx = doc.chunks.size();
+		Chunk c;
+		c.name = full;
+		c.src_file = file;
+		c.line = static_cast<int>(no);
+		doc.chunks.push_back(c);
+		doc.index[full] = idx;
+		stack.push_back({'c', full, static_cast<int>(no), idx});
+	}
+
+	// 同一行关掉 note 并打开 chunk：`~@ -> << 名字 >>= @`（也兼容 `<< 名字 >> @`）。
+	// 等价于分开定义两块，再写一条 [[名字]] -> <<名字>>;。
+	void Parser::note_line(size_t no, const string& raw) {
+		string t = trim(raw);
+		if (has_prefix(t, "~@") && t.find("->") != string::npos) {
+			string tail = trim(t.substr(t.find("->") + 2));
+			if (!has_prefix(tail, "<<")) throw Error(file, no, "连写应为 ~@ -> << 名字 >>= @");
+			size_t e = tail.find(">>", 2);
+			if (e == string::npos) throw Error(file, no, "连写应为 ~@ -> << 名字 >>= @");
+			string after = trim(tail.substr(e + 2));
+			if (!after.empty() && after[0] == '=') after = trim(after.substr(1));
+			string cname = trim(tail.substr(2, e - 2));
+			if (after != "@" || cname.empty())
+				throw Error(file, no, "连写应为 ~@ -> << 名字 >>= @");
+			size_t nidx = top().idx;
+			close_block(no);
+			// 关掉 note 后把这条显式关联也记下：连写与分开写 + 关联等价。
+			// src 已是全名，src_ns 留空避免再拼一次当前命名空间。
+			Relation r;
+			r.src = doc.notes[nidx].name;
+			r.src_ns = {};
+			r.dst = cname;
+			r.dst_ns = ns;
+			r.src_note = true;
+			r.dst_note = false;
+			r.rel = "->";
+			r.file = file;
+			r.line = static_cast<int>(no);
+			doc.relations.push_back(r);
+			open_chunk(no, cname);
+			return;
+		}
+		if (t == "~@") { close_block(no); return; }
+		string nn, ntype, cn;
+		if (note_head(t, ntype, nn) || chunk_head(t, cn))
+			throw Error(file, no, "note 体内不能再定义块（请用 ~@ 收尾后再写）");
+		scan_cites(no, raw, top().idx);
+	}
+
+	// Callout：读连续的 > 行，后面紧跟的可选 ^id 一并收进同一条知识记录。
+	bool Parser::try_callout(size_t no, const string& raw) {
+		string type, fold, title;
+		if (!callout_head(raw, type, fold, title)) return false;
+		size_t k = i + 1;   // 正文第一行的 0 基下标（也是正文最后一行的 1 基行号）
+		while (k < lines.size() && quote_line(lines[k])) ++k;
+		string bid;
+		size_t end_no = k;
+		if (k < lines.size() && block_id_line(trim(lines[k]), bid)) end_no = k + 1;
+
+		Note n;
+		n.name = "";
+		n.title = title.empty() ? type : title;
+		n.type = type;
+		n.id = bid;
+		n.fold = fold;
+		n.syntax = "callout";
+		n.src_file = file;
+		n.line = static_cast<int>(no);
+		n.end_line = static_cast<int>(end_no);
+		n.body_begin = static_cast<int>(no) + 1;
+		n.body_end = static_cast<int>(k);
+		size_t idx = doc.notes.size();
+		doc.notes.push_back(n);
+		// 正文引用按原稿原行扫描：col 就是原稿里的字节列（含 > 前缀偏移）。
+		string quoted_fence, run;
+		for (size_t m = i + 1; m < k; ++m) {
+			string body = quote_body(lines[m]);
+			if (!quoted_fence.empty()) {
+				if (fence_close(body, quoted_fence)) quoted_fence.clear();
+			} else if (fence_open(body, run)) quoted_fence = run;
+			else scan_cites(m + 1, lines[m], idx);
+		}
+		i = static_cast<size_t>(end_no - 1);
+		return true;
+	}
+
+	void Parser::scan_cites(size_t no, const string& raw, size_t from_note) {
+		size_t p = 0, n = raw.size();
+		while (p < n) {
+			if (raw[p] == '`') {
+				size_t run = 1;
+				while (p + run < n && raw[p + run] == '`') ++run;
+				size_t q = p + run;
+				while (q < n) {
+					if (raw[q] == '`') {
+						size_t r2 = 1;
+						while (q + r2 < n && raw[q + r2] == '`') ++r2;
+						if (r2 == run) { q += r2; break; }
+						q += r2;
+					} else ++q;
+				}
+				p = q;
+				continue;
+			}
+			if (raw[p] == '%' && p + 1 < n && raw[p + 1] == '%') {
+				size_t e = raw.find("%%", p + 2);
+				p = e == string::npos ? n : e + 2;
+				continue;
+			}
+			bool soft = (raw[p] == '*' && p + 2 < n &&
+			             ((raw[p + 1] == '[' && raw[p + 2] == '[') || (raw[p + 1] == '<' && raw[p + 2] == '<')));
+			size_t b0 = soft ? p + 1 : p;
+			if (b0 + 1 < n && ((raw[b0] == '[' && raw[b0 + 1] == '[') || (raw[b0] == '<' && raw[b0 + 1] == '<'))) {
+				bool is_note = raw[b0] == '[';
+				string close = is_note ? "]]" : ">>";
+				size_t e = raw.find(close, b0 + 2);
+				if (e != string::npos) {
+					string inner = raw.substr(b0 + 2, e - (b0 + 2));
+					string tname = trim(inner);
+					bool bad = tname.empty() || tname.find('[') != string::npos || tname.find(']') != string::npos ||
+					           tname.find('<') != string::npos || tname.find('>') != string::npos;
+					if (!bad) {
+						string target = tname, alias;
+						size_t bar = inner.find('|');
+						if (bar != string::npos) {
+							target = trim(inner.substr(0, bar));
+							alias = trim(inner.substr(bar + 1));
+						}
+						if (!target.empty()) {
+							Cite c;
+							c.token = raw.substr(p, e + 2 - p);
+							c.target = target;
+							c.alias = alias;
+							c.target_kind = is_note ? "note" : "chunk";
+							if (target.find("#^") != string::npos && is_note) c.kind = "block";
+							else c.kind = soft ? "soft" : "hard";
+							c.ns = ns;
+							c.file = file;
+							c.line = static_cast<int>(no);
+							c.col = static_cast<int>(p + 1);
+							c.from_note = from_note;
+							doc.cites.push_back(c);
+							p = e + 2;
+							continue;
+						}
+					}
+				}
+			}
+			++p;
+		}
+	}
+
+	void Parser::parse_relation_line(size_t no, const string& t) {
+		string s = trim(t.substr(0, t.size() - 1));   // 去分号
+		string src, dst, r;
+		bool src_note = true, dst_note = true;
+		if (!bracket_end(s, src, src_note, r)) throw Error(file, no, "关系左端点写法不对：" + t);
+		Relation rel;
+		rel.src = src;
+		rel.src_note = src_note;
+		rel.src_ns = ns;
+		if (has_prefix(r, "->")) {
+			rel.rel = "->";
+			r = trim(r.substr(2));
+		} else {
+			size_t sp = r.find_first_of(" \t");
+			if (sp == string::npos) throw Error(file, no, "关系缺少关系名或目标：" + t);
+			rel.rel = r.substr(0, sp);
+			r = trim(r.substr(sp));
+		}
+		string tail;
+		if (!bracket_end(r, dst, dst_note, tail) || !tail.empty())
+			throw Error(file, no, "关系右端点写法不对：" + t);
+		rel.dst = dst;
+		rel.dst_note = dst_note;
+		rel.dst_ns = ns;
+		rel.file = file;
+		rel.line = static_cast<int>(no);
+		doc.relations.push_back(rel);
+		doc.scope_marks.push_back({file, static_cast<int>(no), static_cast<int>(no)});
+	}
+
+	void Parser::parse_assert_line(size_t no, const string& t) {
+		string s = trim(t.substr(6, t.size() - 7));   // assert 与 ; 之间
+		Assertion a;
+		a.file = file;
+		a.line = static_cast<int>(no);
+		if (!has_prefix(s, "<<")) throw Error(file, no, "assert 写法：assert <<A>> uses <<B>> [exactly N];");
+		size_t e1 = s.find(">>", 2);
+		if (e1 == string::npos) throw Error(file, no, "assert 写法不对");
+		a.src = trim(s.substr(2, e1 - 2));
+		string r = trim(s.substr(e1 + 2));
+		size_t space = r.find_first_of(" \t");
+		a.op = r.substr(0, space);
+		if (space == string::npos || (a.op != "uses" && a.op != "independent"))
+			throw Error(file, no, "assert 支持 uses 和 independent：" + t);
+		r = trim(r.substr(space));
+		if (!has_prefix(r, "<<")) throw Error(file, no, "assert 右端要写 <<B>>：" + t);
+		size_t e2 = r.find(">>", 2);
+		if (e2 == string::npos) throw Error(file, no, "assert 写法不对");
+		a.dst = trim(r.substr(2, e2 - 2));
+		string rem = trim(r.substr(e2 + 2));
+		a.count = -1;
+		if (!rem.empty()) {
+			if (!has_prefix(rem, "exactly") || (rem.size() > 7 && rem[7] != ' ' && rem[7] != '\t'))
+				throw Error(file, no, "assert 只认 exactly N 计数：" + t);
+			string num = trim(rem.substr(7));
+			if (num.empty()) throw Error(file, no, "exactly 后要给非负整数");
+			for (char ch : num) if (ch < '0' || ch > '9') throw Error(file, no, "exactly 后要给非负整数");
+			a.count = 0;
+			for (char ch : num) { a.count = a.count * 10 + (ch - '0'); if (a.count > 100000000) a.count = 100000000; }
+		}
+		if (a.src.empty() || a.dst.empty()) throw Error(file, no, "assert 端点为空：" + t);
+		a.src_ns = ns;
+		a.dst_ns = ns;
+		if (a.op == "independent" && a.count >= 0) throw Error(file, no, "independent 不接受 exactly");
+		doc.asserts.push_back(a);
+		doc.scope_marks.push_back({file, static_cast<int>(no), static_cast<int>(no)});
 	}
 ~@
 
 `read_file_head`、`after_kw` 这些小工具单独成块：
 
 << 结构层的小工具 >>= @
-	bool has_sep(const string& name) { return name.find("::") != string::npos; }
 
 	bool ends_with(const string& s, const string& p) {
 		return s.size() >= p.size() && s.compare(s.size() - p.size(), p.size(), p) == 0;
@@ -595,6 +947,110 @@ file<cpp> parse @
 			return 3;
 		}
 		return 0;
+	}
+~@
+
+知识块与 Callout 的形状判据放在结构层前面，与 `chunk_head` 同一层：都整行匹配、都不靠猜。
+
+<< 知识语法工具 >>= @
+	string full_in_ns(const string& name, const vector<string>& ns) {
+		return name.find("::") == string::npos ? join_ns(ns, name) : name;
+	}
+
+	bool ident_key(const string& s);
+	// 名字决定引用目标，后缀只描述类型。空名字保留为匿名块。
+	bool note_head(const string& t, string& type, string& name) {
+		if (!has_prefix(t, "[[") || t.back() != '@') return false;
+		size_t e = t.find("]]", 2);
+		if (e == string::npos) return false;
+		string tail = trim(t.substr(e + 2, t.size() - e - 3));
+		type = "note";
+		if (!tail.empty()) {
+			if (tail.front() != '<' || tail.back() != '>') return false;
+			type = trim(tail.substr(1, tail.size() - 2));
+			if (!ident_key(type)) return false;
+		}
+		name = trim(t.substr(2, e - 2));
+		return true;
+	}
+	// 知识类型 / 关系的标识符：字母、数字、下划线、连字符，首字符为字母或下划线。
+	bool ident_key(const string& s) {
+		if (s.empty()) return false;
+		unsigned char c0 = static_cast<unsigned char>(s[0]);
+		if (!(isalnum(c0) || s[0] == '_') || isdigit(c0)) return false;
+		for (char c : s) {
+			unsigned char u = static_cast<unsigned char>(c);
+			if (!(isalnum(u) || c == '_' || c == '-')) return false;
+		}
+		return true;
+	}
+
+	bool id_char(char c) {
+		unsigned char u = static_cast<unsigned char>(c);
+		return isalnum(u) || c == '-' || c == '_' || u >= 0x80;
+	}
+
+	// 独立一行 `^id`：返回 id（不带 ^）。
+	bool block_id_line(const string& t, string& id) {
+		if (t.size() < 2 || t[0] != '^') return false;
+		for (size_t i = 1; i < t.size(); ++i) if (!id_char(t[i])) return false;
+		id = t.substr(1);
+		return true;
+	}
+
+	// Callout 起始行：`> [!type]`、`> [!type]+ 标题`、`> [!type]- 标题`（缩进至多 3 空格）。
+	bool callout_head(const string& raw, string& type, string& fold, string& title) {
+		size_t k = 0;
+		while (k < raw.size() && raw[k] == ' ') ++k;
+		if (k > 3 || k >= raw.size() || raw[k] != '>') return false;
+		size_t j = k + 1;
+		while (j < raw.size() && raw[j] == ' ') ++j;
+		if (j + 1 >= raw.size() || raw[j] != '[' || raw[j + 1] != '!') return false;
+		j += 2;
+		size_t a = j;
+		while (j < raw.size()) {
+			unsigned char u = static_cast<unsigned char>(raw[j]);
+			if (isalnum(u) || raw[j] == '_' || raw[j] == '-') ++j;
+			else break;
+		}
+		if (j == a || j >= raw.size() || raw[j] != ']') return false;
+		type = raw.substr(a, j - a);
+		++j;
+		fold.clear();
+		if (j < raw.size() && (raw[j] == '+' || raw[j] == '-')) { fold = raw.substr(j, 1); ++j; }
+		title = trim(raw.substr(j));
+		return true;
+	}
+
+	// 引用块行（Callout 的正文行）：至多 3 个前导空格后是 `>`。
+	bool quote_line(const string& raw) {
+		size_t k = 0;
+		while (k < raw.size() && raw[k] == ' ') ++k;
+		return k <= 3 && k < raw.size() && raw[k] == '>';
+	}
+
+	// 剥掉引用块行首的 `>` 与一个可选空格：正文仍是原稿的那几行，只是去掉标记。
+	string quote_body(const string& raw) {
+		size_t k = 0;
+		while (k < raw.size() && raw[k] == ' ') ++k;
+		if (k >= raw.size() || raw[k] != '>') return raw;
+		++k;
+		if (k < raw.size() && raw[k] == ' ') ++k;
+		return raw.substr(k);
+	}
+
+	// 关系端点括号解析：从 s 开头读 `[[...]]` 或 `<<...>>`，返回剩余部分（已 trim）。
+	bool bracket_end(const string& s, string& name, bool& is_note, string& rest) {
+		if (has_prefix(s, "[[")) { is_note = true; }
+		else if (has_prefix(s, "<<")) { is_note = false; }
+		else return false;
+		string close = is_note ? "]]" : ">>";
+		size_t e = s.find(close, 2);
+		if (e == string::npos) return false;
+		name = trim(s.substr(2, e - 2));
+		rest = trim(s.substr(e + 2));
+		if (name.empty() || name.find('[') != string::npos || name.find('<') != string::npos) return false;
+		return true;
 	}
 ~@
 
@@ -729,6 +1185,17 @@ chunk 体不剥注释（块内是代码），只有围栏例外。
 
 ## 十一、剥缩进
 
+> [!case]- 第三个字符
+> area 解析;
+> 把空格写成 `·`，制表符写成 `→`。设两行分别为 `··→甲` 和 `···乙`。
+> 头两个字符可以一起拿掉。到第三个字符，两行仍然都在缩进里，却已经没有共同的字符了。
+> 期望的产物是 `→甲` 和 `·乙`。若两行都顶格，丢掉的恰好是我们想保住的区别。
+^third-char
+
+[[#^third-char]] motivates [[剥缩进]];
+
+[[ 剥缩进 ]]<decision> @
+area 解析;
 剥的是**公共前缀**，不是"最短缩进"。
 
 区别只在一种情形上显形：两行在同一个位置，一个是 tab、一个是空格。按最短长度剥（两者
@@ -740,8 +1207,7 @@ chunk 体不剥注释（块内是代码），只有围栏例外。
 
 实例行必须参与计算：一个体如果只由实例组成，不参与就永远剥不掉外层排版缩进，产物里
 会多一层 tab。
-
-<< 剥缩进 >>= @
+~@ -> << 剥缩进 >>= @
 	void dedent(Chunk& c) {
 		auto& ls = c.lines;
 		while (!ls.empty() && ls.front().kind == Line::Code && is_blank(ls.front().text)) ls.erase(ls.begin());
@@ -792,8 +1258,8 @@ chunk 体不剥注释（块内是代码），只有围栏例外。
 			size_t e = prefix.find("::", i);
 			string seg = prefix.substr(i, (e == string::npos ? prefix.size() : e) - i);
 			if (!seg.empty()) {
+				doc.namespaces.insert(join_ns(ns, seg));
 				ns.push_back(seg);
-				doc.namespaces.insert(join_ns(ns, ""));
 			}
 			if (e == string::npos) break;
 			i = e + 2;
@@ -821,6 +1287,13 @@ chunk 体不剥注释（块内是代码），只有围栏例外。
 			dedent(c);
 			return;
 		}
+		if (f.kind == 'n') {
+			Note& n = doc.notes[f.idx];
+			n.end_line = static_cast<int>(no);
+			n.body_begin = n.line + 1;
+			n.body_end = static_cast<int>(no) - 1;
+			return;
+		}
 		// 分片要各记一段：一个对象在同一篇里可能有好几个体，weave 得把它们各自摆回原文。
 		if (f.kind == 'f') {
 			FileNode& x = doc.files[f.name];
@@ -842,6 +1315,8 @@ chunk 体不剥注释（块内是代码），只有围栏例外。
 
 `push_ns` 为什么不复用 `read_ns_prefix`：后者判断读到了几段，靠的是前缀后面还有东西（`x:: <<a>>` 里的 `<<a>>`），而 `!! a::b::` 里前缀本身就顶到行尾。早先借它时补过一个字符（`prefix + "x"`），结果最后一段永远读不出来，`!!` 开了零层也没人发现，直到某篇附录第一次用它才出错。两个函数对边界的定义不同，就不该互相借。
 
+合上块时要回到 [[剥缩进]]。拿 [[#^third-char|第三个字符]] 手算一次，就能看出为什么只记一个整数长度还不够。
+
 `close_block` 里记下 `end_line`，是解析器替 weave 做的一件事。综合不需要它，`~@` 对 tangle 只是体到此为止；展开需要它，因为那一页要把散文与块按原文顺序交错排出来，必须知道这块吃到第几行、之后回到散文。剥缩进会顺手删掉体首尾的空行，所以不能靠行号集合反推范围，只能记这个显式的结束标记。
 
 ## 十三、入口
@@ -852,12 +1327,12 @@ chunk 体不剥注释（块内是代码），只有围栏例外。
 			feed(i + 1, lines[i]);
 			++i;
 		}
-		if (!stack.empty()) throw Error(file, 0, "有块没有闭合");
+		if (!stack.empty()) throw Error(file, stack.back().line, "有块没有闭合：" + stack.back().name);
 		if (!ns.empty()) throw Error(file, 0, "有命名空间没有闭合：" + join_ns(ns, ""));
 	}
 
 	void Parser::feed(size_t no, const string& raw) {
-		// 围栏：整段字面
+		// 围栏：整段字面（note 的围栏行也在 body_begin..body_end 区间里，由渲染按原稿切出）
 		if (!fence.empty()) {
 			if (fence_close(raw, fence)) { fence.clear(); return; }
 			if (in_chunk()) {
@@ -870,6 +1345,7 @@ chunk 体不剥注释（块内是代码），只有围栏例外。
 		if (!in_file() && fence_open(raw, run)) { fence = run; return; }
 
 		if (in_chunk()) chunk_line(no, raw);
+		else if (in_note()) note_line(no, raw);
 		else if (in_file()) file_line(no, raw);
 		else if (in_list()) list_body(no, raw);
 		else struct_line(no, raw);
@@ -901,7 +1377,34 @@ chunk 体不剥注释（块内是代码），只有围栏例外。
 << 合并多篇 >>= @
 	<< 展开篇序 >>
 	<< 合并产物定义 >>
-	Document merge(vector<Document> docs) {
+	// 等所有收录篇的声明合并后再读字段。只读块头连续的一段，遇到正文就停止。
+	void bind_fields(Document& doc, const string& root) {
+		if (doc.field_types.empty()) return;
+		string last;
+		vector<string> lines;
+		for (Note& n : doc.notes) {
+			if (last != n.src_file) {
+				last = n.src_file;
+				lines = split_lines(read_file(root.empty() ? last : root + "/" + last));
+			}
+			while (n.body_begin <= n.body_end && n.body_begin <= static_cast<int>(lines.size())) {
+				string s = lines[n.body_begin - 1];
+				s = trim(n.syntax == "callout" ? quote_body(s) : s);
+				size_t p = s.find_first_of(" \t");
+				if (p == string::npos || s.back() != ';') break;
+				string key = s.substr(0, p);
+				if (!doc.field_types.count(key)) break;
+				string value = trim(s.substr(p, s.size() - p - 1));
+				if (value.empty() || !n.fields.emplace(key, value).second)
+					throw Error(n.src_file, n.body_begin, "字段为空或重复：" + key);
+				++n.body_begin;
+			}
+		}
+		doc.cites.erase(std::remove_if(doc.cites.begin(), doc.cites.end(), [&](const Cite& c) {
+			return c.from_note != SIZE_MAX && c.line < doc.notes[c.from_note].body_begin;
+		}), doc.cites.end());
+	}
+	Document merge(vector<Document> docs, const string& root) {
 		Document out;
 		// 一、清单先合：书只能一本，部按名字合并，kids 按输入次序接在后面。
 		for (auto& d : docs) {
@@ -962,6 +1465,184 @@ chunk 体不剥注释（块内是代码），只有围栏例外。
 		if (top != out.dirs.end() && !top->second.declared)
 			throw Error(top->second.src_file, top->second.line, "top 必须先 dir top @");
 		<< 从根能走到的目录 >>
+		bind_fields(out, root);
+		return out;
+	}
+~@
+
+知识查询（`find_note` / `cite_target` / `note_body` / `relation_end` / `assert_chunk` / `prose_items`）放在匿名命名空间之外，给 `check`、Weave 和 diff 共用，保证三处对「`[[…]]` 指谁」的回答永远一致。
+
+<< 知识查询 >>= @
+	// 匹配 page#^id 里的 page：优先按 book 收录的篇（order）找；路径去 .nw 或基名去 .nw 相同都算。
+	bool essay_matches(const string& src, const string& page) {
+		if (src == page) return true;
+		string no_ext = src;
+		if (no_ext.size() > 3 && no_ext.compare(no_ext.size() - 3, 3, ".nw") == 0)
+			no_ext = no_ext.substr(0, no_ext.size() - 3);
+		if (no_ext == page) return true;
+		size_t slash = src.find_last_of("/\\");
+		string base = slash == string::npos ? src : src.substr(slash + 1);
+		string bstem = base;
+		if (bstem.size() > 3 && bstem.compare(bstem.size() - 3, 3, ".nw") == 0)
+			bstem = bstem.substr(0, bstem.size() - 3);
+		return bstem == page;
+	}
+
+	size_t find_note(const Document& doc, const string& target0, const vector<string>& ns,
+	                 const string& src_file) {
+		string target = trim(target0);
+		size_t hash = target.find("#^");
+		if (hash != string::npos) {
+			string page = trim(target.substr(0, hash));
+			string bid = trim(target.substr(hash + 2));
+			size_t hit = SIZE_MAX;
+			for (size_t i = 0; i < doc.notes.size(); ++i) {
+				const Note& n = doc.notes[i];
+				if (n.id != bid || n.id.empty()) continue;
+				if (page.empty()) {
+					if (n.src_file != src_file) continue;
+				} else {
+					bool in_essay = essay_matches(n.src_file, page);
+					if (!in_essay) {
+						for (const string& src : doc.order)
+							if (src == n.src_file && essay_matches(src, page)) { in_essay = true; break; }
+					}
+					if (!in_essay) continue;
+				}
+				if (hit != SIZE_MAX) return SIZE_MAX;   // 同篇内 ^id 重复：有歧义，不猜
+				hit = i;
+			}
+			return hit;
+		}
+		string full = full_in_ns(target, ns);
+		auto it = doc.note_index.find(full);
+		if (it != doc.note_index.end()) return it->second;
+		// 再按标题找一次（Callout 常以标题称呼）：只有唯一同名标题时才认，避免歧义劫持。
+		size_t hit = SIZE_MAX;
+		for (size_t i = 0; i < doc.notes.size(); ++i) {
+			if (doc.notes[i].syntax != "callout" || doc.notes[i].title != target) continue;
+			if (hit != SIZE_MAX) return SIZE_MAX;
+			hit = i;
+		}
+		return hit;
+	}
+
+	size_t cite_target(const Document& doc, const Cite& c) {
+		if (c.target_kind == "chunk") {
+			string full = full_in_ns(c.target, c.ns);
+			auto it = doc.index.find(full);
+			return it == doc.index.end() ? SIZE_MAX : it->second;
+		}
+		return find_note(doc, c.target, c.ns, c.file);
+	}
+
+	size_t relation_end(const Document& doc, const string& name, const vector<string>& ns,
+	                    bool is_note, const string& src_file) {
+		if (is_note) return find_note(doc, name, ns, src_file);
+		string full = full_in_ns(name, ns);
+		auto it = doc.index.find(full);
+		return it == doc.index.end() ? SIZE_MAX : it->second;
+	}
+
+	size_t assert_chunk(const Document& doc, const string& name, const vector<string>& ns) {
+		auto it = doc.index.find(full_in_ns(name, ns));
+		return it == doc.index.end() ? SIZE_MAX : it->second;
+	}
+
+	vector<string> note_body(const Document& doc, size_t idx, const string& root) {
+		vector<string> out;
+		if (idx >= doc.notes.size()) return out;
+		const Note& n = doc.notes[idx];
+		if (n.body_end < n.body_begin) return out;
+		string path = root.empty() ? n.src_file : root + "/" + n.src_file;
+		if (!std::filesystem::exists(path)) return out;
+		vector<string> lines = split_lines(read_file(path));
+		for (int no = n.body_begin; no <= n.body_end && no <= static_cast<int>(lines.size()); ++no) {
+			if (no < 1) continue;
+			out.push_back(n.syntax == "callout" ? quote_body(lines[no - 1]) : lines[no - 1]);
+		}
+		return out;
+	}
+
+	// 原稿散文区间索引：把 chunk、note、接线、书/部体、scope_marks 覆盖的行剔除，剩下的按围栏切开。
+	vector<ProseItem> prose_items(const Document& doc, const string& root) {
+		vector<ProseItem> out;
+		set<string> files(doc.order.begin(), doc.order.end());
+		auto add_spans = [&](const vector<Span>& spans, map<string, vector<std::pair<int, int>>>& m) {
+			for (const Span& sp : spans) {
+				m[sp.file].push_back({sp.begin, sp.end});
+				if (!doc.order.empty()) files.insert(sp.file);
+			}
+		};
+		map<string, vector<std::pair<int, int>>> ranges;
+		for (const Chunk& c : doc.chunks) {
+			ranges[c.src_file].push_back({c.line, c.end_line > c.line ? c.end_line : c.line});
+			if (doc.order.empty()) files.insert(c.src_file);
+		}
+		for (const Note& n : doc.notes) {
+			ranges[n.src_file].push_back({n.line, n.end_line > n.line ? n.end_line : n.line});
+			if (doc.order.empty()) files.insert(n.src_file);
+		}
+		add_spans(doc.scope_marks, ranges);
+		for (const auto& kv : doc.files) add_spans(kv.second.spans, ranges);
+		for (const auto& kv : doc.dirs) add_spans(kv.second.spans, ranges);
+		for (const auto& kv : doc.parts) add_spans(kv.second.spans, ranges);
+		add_spans(doc.book.spans, ranges);
+		for (const auto& kv : ranges) files.insert(kv.first);
+
+		for (const string& src : files) {
+			string path = root.empty() ? src : root + "/" + src;
+			if (!std::filesystem::exists(path)) continue;
+			vector<string> lines = split_lines(read_file(path));
+			vector<char> cov(lines.size() + 2, 0);
+			for (const auto& r : ranges[src]) {
+				int a = std::max(1, r.first), b = std::min(static_cast<int>(lines.size()), r.second);
+				for (int k = a; k <= b; ++k) cov[k] = 1;
+			}
+			string fence;
+			vector<string> para;
+			int para_first = 0;
+			auto flush = [&]() {
+				if (para.empty()) return;
+				ProseItem it;
+				it.file = src;
+				it.line = para_first;
+				it.end = para_first + static_cast<int>(para.size()) - 1;
+				it.level = 0;
+				it.text = join_lines(para);
+				out.push_back(it);
+				para.clear();
+			};
+			for (size_t i = 0; i < lines.size(); ++i) {
+				int no = static_cast<int>(i + 1);
+				if (cov[no]) { flush(); continue; }
+				const string& ln = lines[i];
+				if (!fence.empty()) {
+					if (fence_close(ln, fence)) fence.clear();
+					flush();
+					continue;
+				}
+				string run;
+				if (fence_open(ln, run)) { fence = run; flush(); continue; }
+				string t = trim(ln);
+				if (t.empty()) { flush(); continue; }
+				size_t h = 0;
+				while (h < t.size() && t[h] == '#') ++h;
+				if (h >= 1 && h <= 6 && (h == t.size() || t[h] == ' ')) {
+					flush();
+					ProseItem it{src, no, no, static_cast<int>(h), trim(t.substr(h))};
+					out.push_back(it);
+					continue;
+				}
+				if (para.empty()) para_first = no;
+				para.push_back(ln);
+			}
+			flush();
+		}
+		std::stable_sort(out.begin(), out.end(), [](const ProseItem& a, const ProseItem& b) {
+			if (a.file != b.file) return a.file < b.file;
+			return a.line < b.line;
+		});
 		return out;
 	}
 ~@
@@ -995,6 +1676,47 @@ chunk 体不剥注释（块内是代码），只有围栏例外。
 				throw Error(c.src_file, c.line, "chunk 在两篇里都实现了：" + c.name);
 			out.index[c.name] = out.chunks.size();
 			out.chunks.push_back(c);
+		}
+		// 知识块与引用一起并：cites 里的 from_note 是单篇内下标，跨篇要重映射。
+		vector<size_t> nmap(d.notes.size(), SIZE_MAX);
+		for (size_t i = 0; i < d.notes.size(); ++i) {
+			Note& n = d.notes[i];
+			if (!n.name.empty() && out.note_index.count(n.name))
+				throw Error(n.src_file, n.line, "note 在两篇里都定义了：" + n.name + "（先见于 " +
+				            out.notes[out.note_index[n.name]].src_file + ":" +
+				            std::to_string(out.notes[out.note_index[n.name]].line) + "）");
+			nmap[i] = out.notes.size();
+			out.notes.push_back(n);
+			if (!n.name.empty()) out.note_index[n.name] = nmap[i];
+		}
+		for (auto c : d.cites) {
+			if (c.from_note != SIZE_MAX && c.from_note < nmap.size()) c.from_note = nmap[c.from_note];
+			out.cites.push_back(c);
+		}
+		out.relations.insert(out.relations.end(), d.relations.begin(), d.relations.end());
+		out.asserts.insert(out.asserts.end(), d.asserts.begin(), d.asserts.end());
+		out.views.insert(out.views.end(), d.views.begin(), d.views.end());
+		for (const auto& kv : d.vocab) {
+			auto it = out.vocab.find(kv.first);
+			if (it != out.vocab.end())
+				throw Error(kv.second.file, kv.second.line, "知识类型重复声明：" + kv.first +
+				            "（先见于 " + it->second.file + ":" + std::to_string(it->second.line) + "）");
+			out.vocab.insert(kv);
+		}
+		for (const auto& kv : d.relation_types) {
+			auto it = out.relation_types.find(kv.first);
+			if (it != out.relation_types.end())
+				throw Error(kv.second.file, kv.second.line, "关系重复声明：" + kv.first +
+				            "（先见于 " + it->second.file + ":" + std::to_string(it->second.line) + "）");
+			out.relation_types.insert(kv);
+		}
+		out.review.insert(d.review.begin(), d.review.end());
+		for (const auto& kv : d.field_types) {
+			auto it = out.field_types.find(kv.first);
+			if (it != out.field_types.end())
+				throw Error(kv.second.file, kv.second.line, "字段重复声明：" + kv.first +
+				            "（先见于 " + it->second.file + ":" + std::to_string(it->second.line) + "）");
+			out.field_types.insert(kv);
 		}
 		for (auto& kv : d.dirs) {
 			DirNode& slot = out.dirs[kv.first];
@@ -1095,10 +1817,17 @@ chunk 体不剥注释（块内是代码），只有围栏例外。
 		}
 		o << "},\n";
 
+		o << "  \"namespaces\": [";
+		first = true;
+		for (const auto& name : doc.namespaces) {
+			o << (first ? "" : ", ") << json_str(name);
+			first = false;
+		}
+		o << "],\n";
 		o << "  \"dirs\": {";
 		first = true;
 		for (const auto& kv : doc.dirs) {
-			o << (first ? "" : ", ") << json_str(kv.first) << ": {\"mounts\": [";
+			o << (first ? "" : ", ") << json_str(kv.first) << ": {\"name\": " << json_str(kv.first) << ", \"mounts\": [";
 			const vector<Mount>& ms = kv.second.mounts;
 			for (size_t i = 0; i < ms.size(); ++i)
 				o << (i ? ", " : "") << "{\"kind\": " << json_str(ms[i].is_dir ? "dir" : "file")
@@ -1121,12 +1850,118 @@ chunk 体不剥注释（块内是代码），只有围栏例外。
 		}
 		o << "},\n";
 
+		<< ast 知识部分 >>
+
 		<< 实例的编号 >>
 		o << "]\n}\n";
 		return o.str();
 	}
 
 	}  // namespace nw
+~@
+
+<< ast 知识部分 >>= @
+	o << "  \"notes\": [";
+	for (size_t i = 0; i < doc.notes.size(); ++i) {
+		const Note& n = doc.notes[i];
+		o << (i ? ", " : "") << "{\"name\": " << json_str(n.name) << ", \"title\": " << json_str(n.title)
+		  << ", \"type\": " << json_str(n.type) << ", \"id\": " << json_str(n.id)
+		  << ", \"fold\": " << json_str(n.fold) << ", \"syntax\": " << json_str(n.syntax)
+		  << ", \"file\": " << json_str(n.src_file) << ", \"line\": " << n.line
+		  << ", \"end\": " << n.end_line << ", \"body_begin\": " << n.body_begin
+		  << ", \"body_end\": " << n.body_end << ", \"fields\": {";
+		bool comma = false;
+		for (const auto& kv : n.fields) {
+			o << (comma ? ", " : "") << json_str(kv.first) << ": " << json_str(kv.second);
+			comma = true;
+		}
+		o << "}}";
+	}
+	o << "],\n  \"cites\": [";
+	for (size_t i = 0; i < doc.cites.size(); ++i) {
+		const Cite& c = doc.cites[i];
+		size_t tgt = cite_target(doc, c);
+		o << (i ? ", " : "") << "{\"token\": " << json_str(c.token) << ", \"target\": " << json_str(c.target)
+		  << ", \"alias\": " << json_str(c.alias) << ", \"target_kind\": " << json_str(c.target_kind)
+		  << ", \"kind\": " << json_str(c.kind) << ", \"file\": " << json_str(c.file)
+		  << ", \"line\": " << c.line << ", \"end\": " << c.line << ", \"col\": " << c.col
+		  << ", \"col_end\": " << (c.col + static_cast<int>(c.token.size()) - 1)
+		  << ", \"from_note\": " << (c.from_note == SIZE_MAX ? -1 : static_cast<long long>(c.from_note))
+		  << ", \"resolved\": " << (tgt == SIZE_MAX ? -1 : static_cast<long long>(tgt)) << "}";
+	}
+	o << "],\n  \"relations\": [";
+	for (size_t i = 0; i < doc.relations.size(); ++i) {
+		const Relation& r = doc.relations[i];
+		size_t s = relation_end(doc, r.src, r.src_ns, r.src_note, r.file);
+		size_t d = relation_end(doc, r.dst, r.dst_ns, r.dst_note, r.file);
+		o << (i ? ", " : "") << "{\"src\": " << json_str(r.src) << ", \"dst\": " << json_str(r.dst)
+		  << ", \"src_kind\": " << json_str(r.src_note ? "note" : "chunk")
+		  << ", \"dst_kind\": " << json_str(r.dst_note ? "note" : "chunk")
+		  << ", \"rel\": " << json_str(r.rel) << ", \"file\": " << json_str(r.file) << ", \"line\": " << r.line
+		  << ", \"src_id\": " << (s == SIZE_MAX ? -1 : static_cast<long long>(s))
+		  << ", \"dst_id\": " << (d == SIZE_MAX ? -1 : static_cast<long long>(d)) << "}";
+	}
+	o << "],\n  \"vocabulary\": {";
+	first = true;
+	for (const auto& kv : doc.vocab) {
+		o << (first ? "" : ", ") << json_str(kv.first) << ": {\"label\": " << json_str(kv.second.label)
+		  << ", \"file\": " << json_str(kv.second.file) << ", \"line\": " << kv.second.line << "}";
+		first = false;
+	}
+	o << "},\n  \"relation_types\": {";
+	first = true;
+	for (const auto& kv : doc.relation_types) {
+		o << (first ? "" : ", ") << json_str(kv.first) << ": {\"label\": " << json_str(kv.second.label)
+		  << ", \"file\": " << json_str(kv.second.file) << ", \"line\": " << kv.second.line << "}";
+		first = false;
+	}
+	o << "},\n  \"field_types\": {";
+	first = true;
+	for (const auto& kv : doc.field_types) {
+		o << (first ? "" : ", ") << json_str(kv.first) << ": {\"label\": " << json_str(kv.second.label)
+		  << ", \"file\": " << json_str(kv.second.file) << ", \"line\": " << kv.second.line << "}";
+		first = false;
+	}
+	o << "},\n  \"review\": [";
+	first = true;
+	for (const string& key : doc.review) {
+		o << (first ? "" : ", ") << json_str(key);
+		first = false;
+	}
+	o << "],\n  \"views\": [";
+	for (size_t i = 0; i < doc.views.size(); ++i) {
+		const ViewDef& v = doc.views[i];
+		o << (i ? ", " : "") << "{\"name\": " << json_str(v.name) << ", \"file\": " << json_str(v.file)
+		  << ", \"line\": " << v.line << ", \"end\": " << v.end_line << ", \"rules\": [";
+		for (size_t k = 0; k < v.rules.size(); ++k)
+			o << (k ? ", " : "") << "{\"key\": " << json_str(v.rules[k].key) << ", \"mode\": " << json_str(v.rules[k].mode) << "}";
+		o << "]}";
+	}
+	o << "],\n  \"asserts\": [";
+	for (size_t i = 0; i < doc.asserts.size(); ++i) {
+		const Assertion& a = doc.asserts[i];
+		o << (i ? ", " : "") << "{\"src\": " << json_str(a.src) << ", \"dst\": " << json_str(a.dst)
+		  << ", \"op\": " << json_str(a.op) << ", \"count\": " << a.count
+		  << ", \"file\": " << json_str(a.file) << ", \"line\": " << a.line << "}";
+	}
+	o << "],\n  \"headings\": [";
+	bool first_h = true;
+	vector<ProseItem> prose_all = prose_items(doc);
+	for (const ProseItem& it : prose_all) {
+		if (it.level == 0) continue;
+		o << (first_h ? "" : ", ") << "{\"file\": " << json_str(it.file) << ", \"line\": " << it.line
+		  << ", \"end\": " << it.end << ", \"level\": " << it.level << ", \"text\": " << json_str(it.text) << "}";
+		first_h = false;
+	}
+	o << "],\n  \"prose\": [";
+	bool first_p = true;
+	for (const ProseItem& it : prose_all) {
+		if (it.level != 0) continue;
+		o << (first_p ? "" : ", ") << "{\"file\": " << json_str(it.file) << ", \"line\": " << it.line
+		  << ", \"end\": " << it.end << ", \"level\": 0, \"text\": " << json_str(it.text) << "}";
+		first_p = false;
+	}
+	o << "],\n";
 ~@
 
 << 引号里的字节 >>= @

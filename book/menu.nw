@@ -4,6 +4,45 @@
 
 v3 换了模型：不再把 chunk 想成"C 的声明"，而把它想成**可综合的模块**——先建表（每个 chunk 是什么），再接线（谁出现在哪个文件、哪个位置）。tangle 就是综合，weave 是同一份 AST 的另一种综合结果。
 
+到了 v4，散文中的一段话也可以有名字。第一章末的补记里，十月和十二月的两段开发记录各自保留了原话。把它们放在一起读，便知道把编程交给 agent 以后，我为什么还在意 [[选择理解的权利]]。
+
+读到第三章的 [[剥缩进]]，可以先看一组输入怎样区分两种算法，再沿着关联读到实现和回归测试。反过来，从 << 剥缩进 >> 也能找到这组输入。两条路都留在书里。前一条沿着问题走，后一条沿着程序走。
+
+## 这本书的读法
+
+vocabulary 本书 @
+	decision 设计取舍;
+	case 边界样例;
+	check 核对记录;
+	contract 结构约定;
+	record 讨论摘录;
+~@
+
+field area 所属环节;
+field status 进度;
+relation motivates 解释缘由;
+relation verifies 核对入口;
+relation revises 修订;
+review ->;
+review verifies;
+
+view 先读论述 @
+	chunk fold;
+	case summary;
+	decision index;
+	contract index;
+~@
+
+view 对照实现 @
+	prose summary;
+	chunk show;
+	case show;
+	check index;
+	case index;
+~@
+
+「先读论述」把每段程序留成一个能打开的名字。「对照实现」把代码与边界样例放在眼前。两种读法共用篇序，首页列出这本书选出的四类条目。读者可以单独改一类的显示方式。
+
 ## 章次
 
 目录不是另一份文件，也不是一份产物：它就是下面这几个 `book` / `part` 块。`parse` 把它们读进 AST，`tangle` 照它的次序铺盘，`weave` 照它的次序排页——**顺序只有一份**，不再有"页序一套、装配序另一套"。
@@ -46,6 +85,7 @@ part ch1 @
 	essay book/Chapter 1/4-decisions.nw;
 	essay book/Chapter 1/5-why.nw;
 	essay book/Chapter 1/6-outlook.nw;
+	essay book/Chapter 1/7-v4.nw;
 ~@
 
 part ch2 @

@@ -149,6 +149,71 @@ class BookDef:
     end_no: int = 0
 
 
+@dataclass
+class Note:
+    name: str = ""        # 全名；匿名 Callout 为空
+    title: str = ""
+    type: str = "note"
+    id: str = ""          # Callout ^id（不带 ^）
+    fold: str = ""        # + 或 -
+    syntax: str = "native"  # native | callout
+    source: str = ""
+    no: int = 0
+    end_no: int = 0
+    body_begin: int = 0
+    body_end: int = 0
+    idx: int = -1         # 在 Document.notes 里的下标（内部用）
+    fields: dict = field(default_factory=dict)
+
+
+@dataclass
+class Cite:
+    token: str
+    target: str
+    alias: str
+    target_kind: str
+    kind: str
+    ns: tuple
+    no: int
+    col: int              # 1 基字节列（与 C++ 一致）
+    fname: str = ""
+    from_note: int = -1
+
+
+@dataclass
+class Relation:
+    src: str
+    dst: str
+    src_ns: tuple
+    dst_ns: tuple
+    src_note: bool
+    dst_note: bool
+    rel: str = "->"
+    fname: str = ""
+    no: int = 0
+
+
+@dataclass
+class ViewDef:
+    name: str
+    rules: list
+    fname: str = ""
+    no: int = 0
+    end_no: int = 0
+
+
+@dataclass
+class Assertion:
+    src: str
+    dst: str
+    src_ns: tuple
+    dst_ns: tuple
+    count: int = -1
+    op: str = "uses"
+    fname: str = ""
+    no: int = 0
+
+
 class NWError(Exception):
     def __init__(self, no, msg):
         super().__init__(msg)
@@ -188,6 +253,83 @@ RE_NS_USE     = re.compile(r"^((?:[\w.-]+::)+)(.*)$")
 RE_INSTS      = re.compile(r"^(<<[^>]*>>)(?:\s*\|\s*<<[^>]*>>)*\s*$")
 RE_ONE_INST   = re.compile(r"<<\s*([^<>]+?)\s*>>")
 RE_FENCE      = re.compile(r"^(`{3,})")
+
+# 知识与关系语句（ASCII 字符集与 C++ isalnum 的 C locale 保持一致）
+RE_IDENT_KEY  = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+RE_VOCAB_OPEN = re.compile(r"^vocabulary[ \t]+(\S.*)@\s*$")
+RE_VIEW_OPEN  = re.compile(r"^view[ \t]+(\S.*)@\s*$")
+
+
+def callout_head_py(raw):
+    k = 0
+    while k < len(raw) and raw[k] == " ": k += 1
+    if k > 3 or k >= len(raw) or raw[k] != ">": return None
+    j = k + 1
+    while j < len(raw) and raw[j] == " ": j += 1
+    if j + 1 >= len(raw) or raw[j] != "[" or raw[j + 1] != "!": return None
+    j += 2
+    a = j
+    while j < len(raw) and (raw[j].isascii() and raw[j].isalnum() or raw[j] in "_-"):
+        j += 1
+    if j == a or j >= len(raw) or raw[j] != "]": return None
+    typ = raw[a:j]
+    j += 1
+    fold = ""
+    if j < len(raw) and raw[j] in "+-":
+        fold = raw[j]
+        j += 1
+    return typ, fold, raw[j:].strip()
+
+
+def note_head_py(t):
+    end = t.find("]]", 2)
+    if not t.startswith("[[") or end == -1 or not t.endswith("@"):
+        return None
+    tail = t[end + 2:-1].strip()
+    if not tail:
+        return ("note", t[2:end].strip())
+    if tail.startswith("<") and tail.endswith(">") and RE_IDENT_KEY.fullmatch(tail[1:-1].strip()):
+        return (tail[1:-1].strip(), t[2:end].strip())
+
+
+def id_char_py(c):
+    o = ord(c)
+    return ("A" <= c <= "Z") or ("a" <= c <= "z") or ("0" <= c <= "9") or c in "-_" or o >= 0x80
+
+
+def block_id_py(t):
+    if len(t) < 2 or not t.startswith("^"): return None
+    return t[1:] if all(id_char_py(c) for c in t[1:]) else None
+
+
+def quote_line_py(raw):
+    n = len(raw) - len(raw.lstrip(" "))
+    return n <= 3 and n < len(raw) and raw[n] == ">"
+
+
+def quote_body_py(raw):
+    n = 0
+    while n < len(raw) and raw[n] == " ": n += 1
+    if n >= len(raw) or raw[n] != ">": return raw
+    n += 1
+    if n < len(raw) and raw[n] == " ": n += 1
+    return raw[n:]
+
+
+def bracket_end_py(s):
+    if s.startswith("[["): is_note, close = True, "]]"
+    elif s.startswith("<<"): is_note, close = False, ">>"
+    else: return None
+    e = s.find(close, 2)
+    if e == -1: return None
+    name = s[2:e].strip()
+    rest = s[e + 2:].strip()
+    if not name or "[" in name or "<" in name: return None
+    return name, is_note, rest
+
+
+def full_in_ns(name, ns):
+    return ns_join(ns, name) if "::" not in name else name
 
 
 def ns_join(segs, short=""):
@@ -246,10 +388,21 @@ class Parser:
         self.errors = []
         self.warnings = []
         self.prose = []           # (行号, 文本)，给 weave 留的
-        self.block = []           # (kind, node)，kind ∈ dir/file/chunk/book/part
+        self.block = []           # (kind, node, opening line)，同一对象可多次追加
         self.ns = []              # 当前命名空间段栈
         self.fence = ""           # 非空 = 围栏内
         self.cur_lines = None     # 正在收的 chunk 体
+        self.skip_to = 0          # 已整段消费到第几行（1 基，供 Callout/vocab/view 跳过）
+        self.notes = []
+        self.note_index = {}
+        self.cites = []
+        self.relations = []
+        self.vocab = {}           # key → (label, no, fname)
+        self.field_types, self.review = {}, set()
+        self.relation_types = {}  # key → (label, no, fname)
+        self.views = []
+        self.asserts = []
+        self.scope_spans = []
 
     def err(self, no, msg):
         self.errors.append(f"{self.fname}:{no}: {msg}")
@@ -278,6 +431,8 @@ class Parser:
 
         if self._in_chunk():
             self._chunk_line(no, raw)
+        elif self._in_note():
+            self._note_line(no, raw)
         elif self._in_file():
             self._file_line(no, raw)
         elif self._in_list():
@@ -287,6 +442,9 @@ class Parser:
 
     def _in_chunk(self):
         return bool(self.block) and self.block[-1][0] == "chunk"
+
+    def _in_note(self):
+        return bool(self.block) and self.block[-1][0] == "note"
 
     def _in_file(self):
         return bool(self.block) and self.block[-1][0] == "file"
@@ -316,6 +474,7 @@ class Parser:
             return
         m = RE_NS_POP.match(t)
         if m:
+            self.scope_spans.append((no, no))
             n = m.group(1).count("~::")
             if n > len(self.ns):
                 self.err(no, "~:: 没有对应的开层")
@@ -324,6 +483,7 @@ class Parser:
             return
         m = RE_NS_DECL.match(t)
         if m:
+            self.scope_spans.append((no, no))
             if self._in_file():
                 self.err(no, "file 体内不能声明命名空间（!! 只在块外）")
                 return
@@ -402,24 +562,349 @@ class Parser:
         # ---- chunk 定义 ----
         m = RE_CHUNK_DEF.match(t)
         if m:
-            if self._in_file():
-                self.err(no, "file 体内不能定义 chunk（file 体只能实例化）")
-                return
-            name = m.group(1)
-            full = self._chunk_fullname(name, no)
-            if full is None:
-                return
-            if full in self.chunks:
-                self.err(no, f"chunk {full} 重复实现")
-                return
-            ch = Chunk(full, [], no)
-            self.chunks[full] = ch
-            self.block.append(("chunk", ch))
-            self.cur_lines = ch.lines
+            self._open_chunk_def(no, m.group(1))
             return
 
+        # ---- 知识块 / Callout / 词汇 / 视图 / 关系 / 断言（文档层）----
+        if not self.block:
+            if self._try_callout(no, raw):
+                return
+            nt = note_head_py(t)
+            if nt:
+                self._open_note(no, nt[1], nt[0], "native")
+                return
+            m = RE_VOCAB_OPEN.match(t)
+            if m and t.endswith("@"):
+                vname = m.group(1).strip()
+                if not vname or vname.endswith("="):
+                    self.err(no, "vocabulary 写法不对")
+                    return
+                j = self._index + 1
+                while j < len(self.raw) and strip_comment(self.raw[j], j + 1).strip() != "~@":
+                    j += 1
+                if j >= len(self.raw):
+                    self.err(no, "vocabulary 没有闭合（缺 ~@）")
+                    return
+                bad = False
+                for k in range(self._index + 1, j):
+                    s = strip_comment(self.raw[k], k + 1).strip()
+                    if not s:
+                        continue
+                    if not s.endswith(";"):
+                        self.err(k + 1, f"词汇项以分号结尾：{s}")
+                        bad = True
+                        continue
+                    body = s[:-1].strip()
+                    parts = body.split(None, 1)
+                    key = parts[0] if parts else ""
+                    label = parts[1].strip() if len(parts) > 1 else ""
+                    if not RE_IDENT_KEY.match(key):
+                        self.err(k + 1, f"知识类型标识符写法不对：{key}")
+                    elif key in self.vocab:
+                        prev = self.vocab[key]
+                        self.err(k + 1, f"知识类型重复声明：{key}（先见于 {prev[2]}:{prev[1]}）")
+                    else:
+                        self.vocab[key] = (label or key, k + 1, self.fname)
+                self.scope_spans.append((no, j + 1))
+                self.skip_to = j + 1
+                return
+            m = RE_VIEW_OPEN.match(t)
+            if m and t.endswith("@"):
+                vname = m.group(1).strip()
+                j = self._index + 1
+                while j < len(self.raw) and strip_comment(self.raw[j], j + 1).strip() != "~@":
+                    j += 1
+                if j >= len(self.raw):
+                    self.err(no, "view 没有闭合（缺 ~@）")
+                    return
+                rules = []
+                seen = set()
+                for k in range(self._index + 1, j):
+                    s = strip_comment(self.raw[k], k + 1).strip()
+                    if not s:
+                        continue
+                    if not s.endswith(";"):
+                        self.err(k + 1, f"视图项以分号结尾：{s}")
+                        continue
+                    parts = s[:-1].strip().split()
+                    if len(parts) != 2 or not RE_IDENT_KEY.match(parts[0]) or parts[1] not in ("show", "fold", "summary", "index"):
+                        self.err(k + 1, f"视图项应为 <类型> show、fold、summary 或 index：{s}")
+                        continue
+                    rule = (parts[0], parts[1] == "index")
+                    if rule in seen:
+                        self.err(k + 1, f"视图里重复出现：{parts[0]}")
+                        continue
+                    seen.add(rule)
+                    rules.append((parts[0], parts[1]))
+                self.views.append(ViewDef(vname, rules, self.fname, no, j + 1))
+                self.scope_spans.append((no, j + 1))
+                self.skip_to = j + 1
+                return
+            if t.startswith("relation ") and t.endswith(";"):
+                body = t[len("relation"):].strip()[:-1].strip()
+                parts = body.split(None, 1)
+                key = parts[0] if parts else ""
+                label = parts[1].strip() if len(parts) > 1 else ""
+                if not RE_IDENT_KEY.match(key):
+                    self.err(no, f"关系标识符写法不对：{key}")
+                elif key in self.relation_types:
+                    prev = self.relation_types[key]
+                    self.err(no, f"关系重复声明：{key}（先见于 {prev[2]}:{prev[1]}）")
+                else:
+                    self.relation_types[key] = (label or key, no, self.fname)
+                self.scope_spans.append((no, no))
+                return
+            if t.startswith("review ") and t.endswith(";"):
+                key = t[7:-1].strip()
+                if key != "->" and not RE_IDENT_KEY.fullmatch(key):
+                    self.err(no, "review 需要一个关系名")
+                self.review.add(key)
+                self.scope_spans.append((no, no))
+                return
+            if t.startswith("field ") and t.endswith(";"):
+                body = t[len("field"):].strip()[:-1].strip()
+                parts = body.split(None, 1)
+                key = parts[0] if parts else ""
+                label = parts[1].strip() if len(parts) > 1 else ""
+                if not RE_IDENT_KEY.match(key):
+                    self.err(no, f"字段标识符写法不对：{key}")
+                elif key in self.field_types:
+                    prev = self.field_types[key]
+                    self.err(no, f"字段重复声明：{key}（先见于 {prev[2]}:{prev[1]}）")
+                else:
+                    self.field_types[key] = (label or key, no, self.fname)
+                self.scope_spans.append((no, no))
+                return
+            if t.startswith("assert ") and t.endswith(";"):
+                self._parse_assert(no, t)
+                return
+            if (t.startswith("[[") or t.startswith("<<")) and t.endswith(";"):
+                self._parse_relation(no, t)
+                return
+
         # 其余是散文
+        if not self.block:
+            self._scan_cites(no, raw, -1)
         self.prose.append((no, raw))
+
+    # ------------------------------------------------ 知识块与关系
+
+    def _open_chunk_def(self, no, name):
+        if self._in_file():
+            self.err(no, "file 体内不能定义 chunk（file 体只能实例化）")
+            return
+        full = self._chunk_fullname(name, no)
+        if full is None:
+            return
+        if full in self.chunks:
+            self.err(no, f"chunk {full} 重复实现")
+            return
+        ch = Chunk(full, [], no)
+        ch.source = self.fname
+        self.chunks[full] = ch
+        self.block.append(("chunk", ch, no))
+        self.cur_lines = ch.lines
+
+    def _open_note(self, no, name, typ, syntax):
+        full = full_in_ns(name, self.ns) if name else ""
+        if full and full in self.note_index:
+            prev = self.notes[self.note_index[full]]
+            self.err(no, f"note 重名：{full}（先定义于 {prev.source}:{prev.no}）")
+            return
+        short = typ if not name else (name.rsplit("::", 1)[1] if "::" in name else name)
+        n = Note(name=full, title=short, type=typ, syntax=syntax, source=self.fname,
+                 no=no, body_begin=no + 1, idx=len(self.notes))
+        self.notes.append(n)
+        if full:
+            self.note_index[full] = n.idx
+        self.block.append(("note", n, no))
+
+    def _note_line(self, no, raw):
+        t = raw.strip()
+        if t.startswith("~@") and "->" in t:
+            tail = t[t.find("->") + 2:].strip()
+            ok = tail.startswith("<<")
+            cname, after = "", ""
+            if ok:
+                e = tail.find(">>", 2)
+                if e == -1:
+                    ok = False
+                else:
+                    after = tail[e + 2:].strip()
+                    if after.startswith("="):
+                        after = after[1:].strip()
+                    cname = tail[2:e].strip()
+                    if after != "@" or not cname:
+                        ok = False
+            if not ok:
+                self.err(no, "连写应为 ~@ -> << 名字 >>= @")
+                return
+            n = self.block[-1][1]
+            self._close_block(no)
+            self.relations.append(Relation(n.name, cname, (), tuple(self.ns), True, False,
+                                          "->", self.fname, no))
+            self._open_chunk_def(no, cname)
+            return
+        if t == "~@":
+            self._close_block(no)
+            return
+        if note_head_py(t) or RE_CHUNK_DEF.match(t):
+            self.err(no, "note 体内不能再定义块（请用 ~@ 收尾后再写）")
+            return
+        self._scan_cites(no, raw, self.block[-1][1].idx)
+
+    def _try_callout(self, no, raw):
+        h = callout_head_py(raw)
+        if not h:
+            return False
+        typ, fold, title = h
+        k = self._index + 1
+        while k < len(self.raw) and quote_line_py(self.raw[k]):
+            k += 1
+        bid = ""
+        end_no = k
+        if k < len(self.raw):
+            b = block_id_py(self.raw[k].strip())
+            if b is not None:
+                bid = b
+                end_no = k + 1
+        n = Note(name="", title=title or typ, type=typ, id=bid, fold=fold, syntax="callout",
+                 source=self.fname, no=no, end_no=end_no, body_begin=no + 1, body_end=k,
+                 idx=len(self.notes))
+        self.notes.append(n)
+        fence = ""
+        for m in range(self._index + 1, k):
+            line = quote_body_py(self.raw[m]).strip()
+            if fence:
+                if line.startswith(fence):
+                    fence = ""
+            elif (opening := RE_FENCE.match(line)):
+                fence = opening.group(1)
+            else:
+                self._scan_cites(m + 1, self.raw[m], n.idx)
+        self.skip_to = end_no
+        return True
+
+    def _scan_cites(self, no, raw, from_note):
+        p, n = 0, len(raw)
+        while p < n:
+            if raw[p] == "`":
+                run = 1
+                while p + run < n and raw[p + run] == "`":
+                    run += 1
+                q = p + run
+                while q < n:
+                    if raw[q] == "`":
+                        r2 = 1
+                        while q + r2 < n and raw[q + r2] == "`":
+                            r2 += 1
+                        q += r2
+                        if r2 == run:
+                            break
+                    else:
+                        q += 1
+                p = q
+                continue
+            if raw[p:p + 2] == "%%":
+                e = raw.find("%%", p + 2)
+                p = n if e == -1 else e + 2
+                continue
+            soft = raw[p] == "*" and p + 2 < n and raw[p + 1:p + 3] in ("[[", "<<")
+            b0 = p + 1 if soft else p
+            if b0 + 1 < n and raw[b0:b0 + 2] in ("[[", "<<"):
+                is_note = raw[b0] == "["
+                close = "]]" if is_note else ">>"
+                e = raw.find(close, b0 + 2)
+                if e != -1:
+                    inner = raw[b0 + 2:e]
+                    tname = inner.strip()
+                    bad = (not tname or any(ch in tname for ch in "[]<>"))
+                    if not bad:
+                        if "|" in inner:
+                            t0, a0 = inner.split("|", 1)
+                            target, alias = t0.strip(), a0.strip()
+                        else:
+                            target, alias = tname, ""
+                        if target:
+                            col = len(raw[:p].encode("utf-8")) + 1
+                            kind = "block" if (is_note and "#^" in target) else ("soft" if soft else "hard")
+                            self.cites.append(Cite(
+                                raw[p:e + 2], target, alias,
+                                "note" if is_note else "chunk", kind, tuple(self.ns),
+                                no, col, self.fname, from_note))
+                            p = e + 2
+                            continue
+            p += 1
+
+    def _parse_relation(self, no, t):
+        s = t[:-1].strip()
+        left = bracket_end_py(s)
+        if not left:
+            self.err(no, f"关系左端点写法不对：{t}")
+            return
+        src, src_note, r = left
+        if r.startswith("->"):
+            rel = "->"
+            r = r[2:].strip()
+        else:
+            parts = r.split(None, 1)
+            if len(parts) < 2:
+                self.err(no, f"关系缺少关系名或目标：{t}")
+                return
+            rel, r = parts[0], parts[1].strip()
+        right = bracket_end_py(r)
+        if not right or right[2] != "":
+            self.err(no, f"关系右端点写法不对：{t}")
+            return
+        dst, dst_note, _ = right
+        self.relations.append(Relation(src, dst, tuple(self.ns), tuple(self.ns),
+                                       src_note, dst_note, rel, self.fname, no))
+        self.scope_spans.append((no, no))
+
+    def _parse_assert(self, no, t):
+        s = t[6:-1].strip()
+        if not s.startswith("<<"):
+            self.err(no, f"assert 写法：assert <<A>> uses <<B>> [exactly N];")
+            return
+        e1 = s.find(">>", 2)
+        if e1 == -1:
+            self.err(no, f"assert 写法不对：{t}")
+            return
+        src = s[2:e1].strip()
+        r = s[e1 + 2:].strip()
+        op, _, r = r.replace("\t", " ").partition(" ")
+        if op not in ("uses", "independent"):
+            self.err(no, f"assert 支持 uses 和 independent：{t}")
+            return
+        r = r.strip()
+        if not r.startswith("<<"):
+            self.err(no, f"assert 右端要写 <<B>>：{t}")
+            return
+        e2 = r.find(">>", 2)
+        if e2 == -1:
+            self.err(no, f"assert 写法不对：{t}")
+            return
+        dst = r[2:e2].strip()
+        rem = r[e2 + 2:].strip()
+        count = -1
+        if rem:
+            if not (rem.startswith("exactly") and len(rem) > 7 and rem[7] in " \t"):
+                self.err(no, f"assert 只认 exactly N 计数：{t}")
+                return
+            num = rem[7:].strip()
+            if not num or not all("0" <= c <= "9" for c in num):
+                self.err(no, f"exactly 后要给非负整数：{t}")
+                return
+            count = min(int(num), 100000000)
+        if not src or not dst:
+            self.err(no, f"assert 端点为空：{t}")
+            return
+        if op == "independent" and count >= 0:
+            self.err(no, "independent 不接受 exactly")
+            return
+        self.asserts.append(Assertion(src, dst, tuple(self.ns), tuple(self.ns),
+                                      count, op, self.fname, no))
+        self.scope_spans.append((no, no))
 
     # ------------------------------------------------ 开块
 
@@ -453,7 +938,7 @@ class Parser:
                 return
             d.declared = True
         d.touched = True
-        self.block.append(("dir", d))
+        self.block.append(("dir", d, no))
 
     def _open_file(self, no, name, typ, append):
         f = self._file_node(name, typ, no)
@@ -463,7 +948,7 @@ class Parser:
                 return
             f.declared = True
         f.touched = True
-        self.block.append(("file", f))
+        self.block.append(("file", f, no))
 
     def _open_book(self, no, name, append):
         b = self.book
@@ -479,7 +964,7 @@ class Parser:
             b.name = name
             b.no = no
         b.touched = True
-        self.block.append(("book", b))
+        self.block.append(("book", b, no))
 
     def _open_part(self, no, name, append):
         p = self._part_node(name, no)
@@ -489,11 +974,12 @@ class Parser:
                 return
             p.declared = True
         p.touched = True
-        self.block.append(("part", p))
+        self.block.append(("part", p, no))
 
     # ------------------------------------------------ 追加的糖
 
     def _append_dir(self, no, parent, stmt):
+        self.scope_spans.append((no, no))
         d = self._dir_node(parent, no)
         d.touched = True
         m = re.match(r"^dir\s+([\w.-]+)$", stmt)
@@ -511,6 +997,7 @@ class Parser:
         self.err(no, f"dir 只能追加 dir 或 file：{stmt}")
 
     def _append_file(self, no, name, typ, stmt):
+        self.scope_spans.append((no, no))
         f = self._file_node(name, typ, no)
         f.touched = True
         names = RE_ONE_INST.findall(stmt)
@@ -521,12 +1008,14 @@ class Parser:
             f.body.append(Inst(nm, tuple(self.ns), no, self.fname))
 
     def _append_book(self, no, name, kw, key):
+        self.scope_spans.append((no, no))
         if self.book.name != name:
             self.err(no, f"+= 到不存在的 book：{name}")
             return
         self._append_kid(self.book.kids, no, kw, key)
 
     def _append_part(self, no, name, kw, key):
+        self.scope_spans.append((no, no))
         p = self._part_node(name, no)
         p.touched = True
         self._append_kid(p.kids, no, kw, key)
@@ -547,7 +1036,7 @@ class Parser:
         if RE_CLOSE.match(t):
             self._close_block(no)
             return
-        kind, node = self.block[-1]
+        kind, node, _ = self.block[-1]
         m = RE_KID.match(t)
         if not m:
             self.err(no, f"清单里只能写 part / essay / name：{t}")
@@ -575,11 +1064,17 @@ class Parser:
         if not self.block:
             self.err(no, "~@ 没有对应的开层")
             return
-        kind, node = self.block.pop()
+        kind, node, start = self.block.pop()
+        self.scope_spans.append((start, no))
         if kind == "chunk":
             node.end_no = no
             self._dedent(node)
             self.cur_lines = None
+            return
+        if kind == "note":
+            node.end_no = no
+            node.body_begin = node.no + 1
+            node.body_end = no - 1
             return
         if kind in ("book", "part"):
             node.end_no = no
@@ -743,17 +1238,99 @@ class Parser:
     # ------------------------------------------------ 入口
 
     def run(self):
-        for i, raw in enumerate(self.raw, 1):
-            self.feed(i, raw)
+        self._index = 0
+        while self._index < len(self.raw):
+            i = self._index
+            self.feed(i + 1, self.raw[i])
+            nxt = i + 1
+            if self.skip_to > nxt:
+                nxt = self.skip_to
+            self.skip_to = 0
+            self._index = nxt
         if self.block:
-            for kind, node in self.block:
-                self.err(0, f"{kind} {getattr(node, 'name', '?')} 没有闭合")
+            for kind, node, start in self.block:
+                self.err(start, f"{kind} {getattr(node, 'name', '?')} 没有闭合")
         if self.ns:
             self.err(0, f"命名空间 {ns_join(self.ns)} 没有闭合")
         return self
 
 
 # ---------------------------------------------------------------- 解析 + 检查
+
+
+class ProseItemPy:
+    def __init__(self, file, line, end, level, text):
+        self.file, self.line, self.end, self.level, self.text = file, line, end, level, text
+
+
+def prose_items_py(doc, root):
+    """原稿散文里的标题与段落坐标（level=0 段落，1~6 标题）。"""
+    import os
+    ranges = {}
+    def add_rng(f, a, b):
+        ranges.setdefault(f, []).append((a, b))
+    for ch in doc.chunks.values():
+        if ch.source:
+            add_rng(ch.source, ch.no, max(ch.no, ch.end_no))
+    for n in doc.notes:
+        add_rng(n.source, n.no, max(n.no, n.end_no))
+    scope_by_file = getattr(doc, "scope_by_file", None)
+    if scope_by_file is None and doc.p is not None:
+        scope_by_file = {doc.fname: doc.p.scope_spans}
+    for f, spans in (scope_by_file or {}).items():
+        for a, b in spans:
+            add_rng(f, a, b)
+    files = sorted(set(doc.order) | set(ranges.keys()))
+    out = []
+    for src in files:
+        path = os.path.join(root, src) if root else src
+        if not os.path.exists(path):
+            continue
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.read().split("\n")
+        cov = [False] * (len(lines) + 2)
+        for a, b in ranges.get(src, []):
+            for no in range(max(1, a), min(len(lines), b) + 1):
+                cov[no] = True
+        fence = ""
+        para, pfirst = [], 0
+
+        def flush():
+            nonlocal para, pfirst
+            if para:
+                out.append(ProseItemPy(src, pfirst, pfirst + len(para) - 1, 0, "\n".join(para)))
+                para, pfirst = [], 0
+
+        for idx, ln in enumerate(lines):
+            no = idx + 1
+            if no < len(cov) and cov[no]:
+                flush()
+                continue
+            if fence:
+                if ln.strip().startswith(fence):
+                    fence = ""
+                flush()
+                continue
+            m = RE_FENCE.match(ln.strip())
+            if m:
+                fence = m.group(1)
+                flush()
+                continue
+            t = ln.strip()
+            if not t:
+                flush()
+                continue
+            h = len(t) - len(t.lstrip("#"))
+            if 1 <= h <= 6 and (h == len(t) or t[h] == " "):
+                flush()
+                out.append(ProseItemPy(src, no, no, h, t[h:].strip()))
+                continue
+            if not para:
+                pfirst = no
+            para.append(ln)
+        flush()
+    out.sort(key=lambda it: (it.file, it.line))
+    return out
 
 
 class Document:
@@ -765,9 +1342,19 @@ class Document:
         self.files = self.p.files
         self.parts = self.p.parts
         self.book = self.p.book
+        self.notes = self.p.notes
+        self.note_index = dict(self.p.note_index)
+        self.cites = self.p.cites
+        self.relations = self.p.relations
+        self.vocab = dict(self.p.vocab)
+        self.field_types, self.review = self.p.field_types, self.p.review
+        self.relation_types = dict(self.p.relation_types)
+        self.views = self.p.views
+        self.asserts = self.p.asserts
         self.order = []
         self.errors = list(self.p.errors)
         self.warnings = list(self.p.warnings)
+        self.scope_by_file = {fname: list(self.p.scope_spans)}
 
     @classmethod
     def from_files(cls, paths):
@@ -782,7 +1369,11 @@ class Document:
         d.chunks, d.dirs, d.files = {}, {}, {}
         d.parts = {}
         d.book = BookDef()
+        d.notes, d.note_index, d.cites, d.relations = [], {}, [], []
+        d.field_types, d.review = {}, set()
+        d.vocab, d.relation_types, d.views, d.asserts = {}, {}, [], []
         d.order = []
+        d.scope_by_file = {}
         d.errors, d.warnings = [], []
         # 一、清单先合：书只能一本，部按名字合并，kids 按篇序接在后面。
         for sub in docs:
@@ -837,6 +1428,21 @@ class Document:
                 d.errors.append(f"{d.book.no}: book 收了这一篇，但输入里没有：{src}")
                 continue
             d._merge_one(sub)
+        for n in d.notes:
+            raw = by_file[n.source].p.raw
+            while n.body_begin <= n.body_end:
+                line = raw[n.body_begin - 1]
+                line = (quote_body_py(line) if n.syntax == "callout" else line).strip()
+                parts = line[:-1].split(None, 1)
+                if not line.endswith(";") or not parts or parts[0] not in d.field_types or not re.search(r"[ \t]", line):
+                    break
+                key = parts[0]
+                if len(parts) < 2 or key in n.fields:
+                    d.errors.append(f"{n.source}:{n.body_begin}: 字段为空或重复：{key}")
+                    break
+                n.fields[key] = parts[1].strip()
+                n.body_begin += 1
+        d.cites = [c for c in d.cites if c.from_note < 0 or c.no >= d.notes[c.from_note].body_begin]
         return d
 
     def _expand_book(self):
@@ -863,6 +1469,7 @@ class Document:
         return order
 
     def _merge_one(self, sub):
+        self.scope_by_file[sub.fname] = list(sub.p.scope_spans)
         for k, v in sub.chunks.items():
             if k in self.chunks:
                 self.errors.append(
@@ -870,6 +1477,46 @@ class Document:
             else:
                 v.source = sub.fname
                 self.chunks[k] = v
+        nmap = {}
+        for n in sub.notes:
+            if n.name and n.name in self.note_index:
+                prev = self.notes[self.note_index[n.name]]
+                self.errors.append(
+                    f"{n.source or sub.fname}:{n.no}: note 在两篇里都定义了：{n.name}（先见于 {prev.source}:{prev.no}）")
+                nmap[n.idx] = -1
+                continue
+            n2 = Note(n.name, n.title, n.type, n.id, n.fold, n.syntax, n.source or sub.fname,
+                      n.no, n.end_no, n.body_begin, n.body_end, len(self.notes))
+            nmap[n.idx] = n2.idx
+            self.notes.append(n2)
+            if n2.name:
+                self.note_index[n2.name] = n2.idx
+        for c in sub.cites:
+            fn = nmap.get(c.from_note, -1) if c.from_note >= 0 else -1
+            self.cites.append(Cite(c.token, c.target, c.alias, c.target_kind, c.kind, c.ns,
+                                   c.no, c.col, c.fname or sub.fname, fn))
+        self.relations += sub.relations
+        self.asserts += sub.asserts
+        self.views += sub.views
+        for k, v in sub.vocab.items():
+            if k in self.vocab:
+                prev = self.vocab[k]
+                self.errors.append(f"{v[2]}:{v[1]}: 知识类型重复声明：{k}（先见于 {prev[2]}:{prev[1]}）")
+            else:
+                self.vocab[k] = v
+        for k, v in sub.relation_types.items():
+            if k in self.relation_types:
+                prev = self.relation_types[k]
+                self.errors.append(f"{v[2]}:{v[1]}: 关系重复声明：{k}（先见于 {prev[2]}:{prev[1]}）")
+            else:
+                self.relation_types[k] = v
+        self.review.update(sub.review)
+        for k, v in sub.field_types.items():
+            if k in self.field_types:
+                prev = self.field_types[k]
+                self.errors.append(f"{v[2]}:{v[1]}: 字段重复声明：{k}（先见于 {prev[2]}:{prev[1]}）")
+            else:
+                self.field_types[k] = v
         for k, v in sub.dirs.items():
             slot = self.dirs.get(k)
             if slot is None:
@@ -902,6 +1549,64 @@ class Document:
         if full not in self.chunks:
             raise KeyError(full)
         return self.chunks[full]
+
+    def find_note(self, target, ns, src_file):
+        target = target.strip()
+        if "#^" in target:
+            page, bid = target.split("#^", 1)
+            page, bid = page.strip(), bid.strip()
+            hit = -1
+            for i, n in enumerate(self.notes):
+                if not n.id or n.id != bid:
+                    continue
+                if not page:
+                    if n.source != src_file:
+                        continue
+                else:
+                    def match(s):
+                        no_ext = s[:-3] if s.endswith(".nw") else s
+                        base = s.replace("\\", "/").rsplit("/", 1)[-1]
+                        bstem = base[:-3] if base.endswith(".nw") else base
+                        return s == page or no_ext == page or bstem == page
+                    ok = match(n.source)
+                    if not ok:
+                        ok = any(src == n.source and match(src) for src in self.order)
+                    if not ok:
+                        continue
+                if hit != -1:
+                    return -1
+                hit = i
+            return hit
+        full = full_in_ns(target, ns)
+        if full in self.note_index:
+            return self.note_index[full]
+        hit = -1
+        for i, n in enumerate(self.notes):
+            if n.syntax != "callout" or n.title != target:
+                continue
+            if hit != -1:
+                return -1
+            hit = i
+        return hit
+
+    def relation_end(self, name, ns, is_note, src_file):
+        if is_note:
+            return self.find_note(name, ns, src_file)
+        full = full_in_ns(name, ns)
+        if full not in self.chunks:
+            return -1
+        return self._chunk_order_index(full)
+
+    def _chunk_order_index(self, full):
+        return list(self.chunks.keys()).index(full)
+
+    def cite_target(self, c):
+        if c.target_kind == "chunk":
+            full = full_in_ns(c.target, c.ns)
+            if full not in self.chunks:
+                return -1
+            return self._chunk_order_index(full)
+        return self.find_note(c.target, c.ns, c.fname)
 
     # ------------------------------------------------ 检查
 
@@ -970,6 +1675,73 @@ class Document:
         # 8. 物理路径唯一
         seen = {}
         self._walk_paths("", self.dirs.get("top"), seen, {"top"})
+
+        # 9. 知识显式关系、结构断言与 Obsidian 块引用
+        for key in self.review:
+            if key != "->" and key not in self.relation_types:
+                self.errors.append(f"review 未声明的关系：{key}")
+        for r in self.relations:
+            loc = f"{r.fname}:{r.no}: "
+            if r.rel != "->" and r.rel not in self.relation_types:
+                self.errors.append(f"{loc}未声明的关系：{r.rel}（请先用 relation {r.rel} 标签; 声明）")
+            if self.relation_end(r.src, r.src_ns, r.src_note, r.fname) == -1:
+                self.errors.append(
+                    f"{loc}关系左端点找不到（{'note' if r.src_note else 'chunk'}）：{r.src}")
+            if self.relation_end(r.dst, r.dst_ns, r.dst_note, r.fname) == -1:
+                self.errors.append(
+                    f"{loc}关系右端点找不到（{'note' if r.dst_note else 'chunk'}）：{r.dst}")
+
+        chunk_names = list(self.chunks)
+        for a in self.asserts:
+            loc = f"{a.fname}:{a.no}: "
+            sf = full_in_ns(a.src, a.src_ns)
+            df = full_in_ns(a.dst, a.dst_ns)
+            if sf not in self.chunks or df not in self.chunks:
+                if sf not in self.chunks:
+                    self.errors.append(f"{loc}断言里的 chunk 未定义：{sf}")
+                if df not in self.chunks:
+                    self.errors.append(f"{loc}断言里的 chunk 未定义：{df}")
+                continue
+            src_ch, dst_ch = self.chunks[sf], self.chunks[df]
+            if a.op == "independent":
+                todo, seen, found = [src_ch], set(), False
+                while todo and not found:
+                    chunk = todo.pop()
+                    if id(chunk) in seen:
+                        continue
+                    seen.add(id(chunk))
+                    for ln in chunk.lines:
+                        if ln.kind == "inst":
+                            for name in ln.names:
+                                try:
+                                    child = self.resolve(name, ln.ns)
+                                except KeyError:
+                                    continue
+                                if child is dst_ch:
+                                    found = True
+                                todo.append(child)
+                if found:
+                    self.errors.append(f"{loc}结构断言失败：<< {sf} >> independent << {df} >>（存在实例化路径）")
+                continue
+            cnt = 0
+            for ln in src_ch.lines:
+                if ln.kind != "inst":
+                    continue
+                for nm in ln.names:
+                    try:
+                        if self.resolve(nm, ln.ns) is dst_ch:
+                            cnt += 1
+                    except KeyError:
+                        pass
+            bad = cnt != a.count if a.count >= 0 else cnt < 1
+            if bad:
+                extra = f"，要求 {a.count}" if a.count >= 0 else ""
+                self.errors.append(
+                    f"{loc}结构断言失败：<< {sf} >> uses << {df} >>（直接实例化次数 {cnt}{extra}）")
+
+        for c in self.cites:
+            if c.kind == "block" and self.cite_target(c) == -1:
+                self.warnings.append(f"{c.fname}:{c.no}: 找不到知识块的块引用目标：{c.target}")
         return self.errors, self.warnings
 
     def _scan_instances(self):
@@ -1195,7 +1967,7 @@ class Document:
             return {
                 "name": node.name,
                 "mounts": [
-                    {"kind": mt.kind, "name": mt.name, "type": mt.type, "line": mt.no}
+                    {"kind": mt.kind, "name": mt.name, "type": mt.type or "", "line": mt.no}
                     for mt in node.mounts
                 ],
             }
@@ -1215,7 +1987,7 @@ class Document:
             for name, p in self.parts.items()
         }
         instances = []
-        for (name, typ), f in self.files.items():
+        for (name, typ), f in sorted(self.files.items(), key=lambda kv: kv[0][0] + "\x1f" + (kv[0][1] or "")):
             label = name + (f"<{typ}>" if typ else "")
             nth = {}
             for inst in f.body:
@@ -1227,6 +1999,37 @@ class Document:
                     "file": inst.fname or self.fname,
                     "line": inst.no,
                 })
+        notes_json = []
+        for n in self.notes:
+            notes_json.append({
+                "name": n.name, "title": n.title, "type": n.type, "id": n.id, "fold": n.fold,
+                "syntax": n.syntax, "file": n.source or self.fname, "line": n.no, "end": n.end_no,
+                "fields": n.fields, "body_begin": n.body_begin, "body_end": n.body_end,
+            })
+        cites_json = []
+        for c in self.cites:
+            cites_json.append({
+                "token": c.token, "target": c.target, "alias": c.alias, "target_kind": c.target_kind,
+                "kind": c.kind, "file": c.fname, "line": c.no, "end": c.no, "col": c.col,
+                "col_end": c.col + len(c.token.encode("utf-8")) - 1,
+                "from_note": c.from_note, "resolved": self.cite_target(c),
+            })
+        rels_json = []
+        for r in self.relations:
+            s = self.relation_end(r.src, r.src_ns, r.src_note, r.fname)
+            d = self.relation_end(r.dst, r.dst_ns, r.dst_note, r.fname)
+            rels_json.append({
+                "src": r.src, "dst": r.dst, "src_kind": "note" if r.src_note else "chunk",
+                "dst_kind": "note" if r.dst_note else "chunk", "rel": r.rel,
+                "file": r.fname, "line": r.no, "src_id": s, "dst_id": d,
+            })
+        views_json = [{
+            "name": v.name, "file": v.fname, "line": v.no, "end": v.end_no,
+            "rules": [{"key": k, "mode": m} for k, m in v.rules],
+        } for v in self.views]
+        asserts_json = [{
+            "src": a.src, "dst": a.dst, "op": a.op, "count": a.count, "file": a.fname, "line": a.no,
+        } for a in self.asserts]
         return {
             "book": {
                 "name": self.book.name,
@@ -1238,6 +2041,19 @@ class Document:
             "namespaces": sorted(self.p.ns_decls),
             "dirs": {n: dir_json(d) for n, d in self.dirs.items()},
             "files": files,
+            "notes": notes_json,
+            "cites": cites_json,
+            "relations": rels_json,
+            "vocabulary": {k: {"label": v[0], "file": v[2], "line": v[1]} for k, v in self.vocab.items()},
+            "relation_types": {k: {"label": v[0], "file": v[2], "line": v[1]} for k, v in self.relation_types.items()},
+            "review": sorted(self.review),
+            "field_types": {k: {"label": v[0], "file": v[2], "line": v[1]} for k, v in self.field_types.items()},
+            "views": views_json,
+            "asserts": asserts_json,
+            "headings": [{"file": h.file, "line": h.line, "end": h.end, "level": h.level, "text": h.text}
+                         for h in prose_items_py(self, "") if h.level > 0],
+            "prose": [{"file": h.file, "line": h.line, "end": h.end, "level": h.level, "text": h.text}
+                      for h in prose_items_py(self, "") if h.level == 0],
             "instances": instances,
         }
 
@@ -1272,6 +2088,20 @@ def main(argv):
         return 2
 
     doc = Document.from_files(paths)
+    # parse 与 nw 的 cmd_parse 一样只读源并表，不做接线检查（不要求 dir top）。
+    if cmd == "parse" or cmd == "ast":
+        if doc.errors:
+            for e in doc.errors:
+                print("error:", e)
+            return 1
+        for w in doc.warnings:
+            print("warn:", w, file=sys.stderr)
+        if ast:
+            print(json.dumps(doc.ast(), ensure_ascii=False, indent=2))
+        else:
+            title = doc.book.title or doc.book.name
+            print(f"书：{title}，收录 {len(doc.order)} 篇（输入 {len(paths)} 篇）")
+        return 0
     errors, warnings = doc.check()
     for w in warnings:
         print("warn:", w, file=sys.stderr)

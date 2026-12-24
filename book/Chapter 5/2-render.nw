@@ -194,7 +194,7 @@ v2 里这件事不用算：chunk 名里就带着路径（`<<src/sort.c: merge_so
 		out << "<a class=\"tree\" href=\"tree.html#q-" << idx << "\" title=\"查看引用关系\">引用 ↗</a>";
 		if (c.todo) out << "<span>TODO</span>";
 		out << "</figcaption>\n<pre class=\"code\"><code>" << code_html(doc, ctx, idx)
-		    << "</code></pre>\n</figure>\n";
+		    << "</code></pre>\n" << test_records(doc, false, idx) << chunk_backlinks_html(doc, ctx, idx) << "</figure>\n";
 		return out.str();
 	}
 ~@
@@ -202,11 +202,20 @@ v2 里这件事不用算：chunk 名里就带着路径（`<<src/sort.c: merge_so
 << 块的地址 >>= @
 	// 一遍渲染要用的四张表：块落在哪些产物、块链到哪个锚点、
 	// 块定义在哪、块被引用几次。装进一个结构，函数签名就不必长成一串参数。
+	string slug(const string& src);
+	string page_title(const string& src);
+
 	struct Ctx {
 		map<size_t, vector<string>> homes;   // 块 → 产物路径（可多个）
 		map<size_t, string> href;            // 块 → 锚点（同页 #c-n，跨页 页名#c-n）
 		map<size_t, string> where;           // 块 → 定义位置（篇名 + 行号）
 		map<size_t, int> uses;               // 块 → 被引用次数
+		string here;                         // 当前页基名（判断同页还是跨页）
+		map<size_t, string> note_href;       // note 下标 → #n-k 或 页名.html#n-k
+		map<size_t, vector<size_t>> note_cites;   // note 下标 → 指向它的 cite 下标
+		map<size_t, vector<size_t>> chunk_cites;  // chunk 下标 → 指向它的 cite 下标
+		map<size_t, vector<std::pair<size_t, string>>> note_out;   // note → [(chunk, 关系名)]
+		map<size_t, vector<std::pair<size_t, string>>> chunk_in;   // chunk → [(note, 关系名)]
 	};
 
 	// 产物路径的后缀就是语言：`tangle/parse.cpp` 按 cpp 着色。
@@ -222,6 +231,12 @@ v2 里这件事不用算：chunk 名里就带着路径（`<<src/sort.c: merge_so
 		return lang_of(it->second.front());
 	}
 ~@
+
+下面这组函数管知识链接与知识卡，和程序链接分工如下：
+
+- 三种锚点互不混用：知识卡是 `n-<notes 下标>`，实现卡仍是 `c-<序号>`，正文里的引用点是 `ref-<cites 下标>`。同名 note 与 chunk 共存时，正文 `[[问候]]` 落在 `n-…`，实例 `<< 问候 >>` 落在 `c-…`。
+- `c.token` 先换成只含字母数字的占位符再交给 cmark，渲染 inline 树时才回填成 `<a>`。这样 `*[[名字]]` 不会被 Markdown 当成强调符吃掉，`[[A]]` 里的括号也不会被链接语法拆断；替换一律从右往左做，免得前一个替换挪动了后一个的列坐标。
+- 一张知识卡只从 `note_body` 切一次原稿正文；下面依次列显式关系（关系标签取 `relation_types` 的作者标签）与逐位置反查（每条链回 `ref-…`）。实现卡下的 `explained-by` 与 `cited-by` 给出反方向的入口，只走一层，所以知识互引有环也不会递归展开。
 
 << 引用的去向 >>= @
 	// 一个名字 → 一个链接。找不到就画一条划掉的线：读者要看见"这里断了一处"，
@@ -258,6 +273,305 @@ v2 里这件事不用算：chunk 名里就带着路径（`<<src/sort.c: merge_so
 		if (it == ctx.href.end() || it->second.empty())
 			return "<span class=\"inst\"" + tip + ">" + label + "</span>";
 		return "<a class=\"inst\" href=\"" + html_escape(it->second) + "\"" + tip + ">" + label + "</a>";
+	}
+
+	// 原稿里的一个链接在正文页上的前缀：同页 #ref-k，跨页 页名.html#ref-k。
+	string cite_href(const Ctx& ctx, const Cite& c, size_t k) {
+		string frag = "ref-" + std::to_string(k);
+		if (c.file.empty()) return "#" + frag;
+		return (slug(c.file) == ctx.here ? "" : slug(c.file) + ".html") + "#" + frag;
+	}
+
+	string cite_origin_label(const Cite& c) {
+		string title = page_title(c.file);
+		if (title.empty()) title = c.file;
+		return title + " 第 " + std::to_string(c.line) + " 行";
+	}
+
+	// 一个知识引用渲染成什么：解析到了给链接，外部 [[页面]] 保留原样文字，坏块引用画灰。
+	string cite_link_html(const Document& doc, const Ctx& ctx, size_t k) {
+		const Cite& c = doc.cites[k];
+		size_t tgt = cite_target(doc, c);
+		string text = !c.alias.empty() ? c.alias : c.target;
+		string label = html_escape(text);
+		if (c.target_kind == "chunk") label = "&lt;&lt; " + html_escape(text) + " &gt;&gt;";
+		if (tgt == SIZE_MAX) {
+			if (c.kind == "block")
+				return "<span class=\"kref-miss\" title=\"找不到这个块引用目标\">" +
+				       html_escape(c.token) + "</span>";
+			return html_escape(c.token);
+		}
+		string href, cls = "kref kref-" + c.kind;
+		if (c.target_kind == "note" && c.alias.empty()) label = html_escape(doc.notes[tgt].title);
+		if (c.target_kind == "note") {
+			auto h = ctx.note_href.find(tgt);
+			if (h == ctx.note_href.end())
+				return "<span class=\"kref-plain\">" + html_escape(text) + "</span>";
+			href = h->second;
+			cls += " kref-note";
+		} else {
+			auto h = ctx.href.find(tgt);
+			if (h == ctx.href.end()) return "<span class=\"kref-plain\">" + html_escape(text) + "</span>";
+			href = h->second;
+		}
+		string kind_word = c.kind == "soft" ? "提及" : (c.kind == "block" ? "块引用" : "引用");
+		return "<a id=\"ref-" + std::to_string(k) + "\" class=\"" + cls + "\" href=\"" + html_escape(href) +
+		       "\" data-cite=\"" + std::to_string(k) + "\" data-target-kind=\"" + c.target_kind +
+		       "\" title=\"" + kind_word + " · 跳到目标（可就地查看）\">" + label + "</a>";
+	}
+
+	// 把一段散文或 note 正文（lines + 首行号）里的 cite 换成占位符交 cmark，再把 <a> 换回来。
+	// 只有 c.file == src_file 且 from_note 匹配的引用会动，避免跨 note 串线。
+	string md_html_cites(const Document& doc, const Ctx& ctx, const vector<string>& lines,
+	                     int first_line, size_t from_note, const string& src_file) {
+		if (lines.empty()) return string();
+		vector<int> here;
+		for (size_t i = 0; i < doc.cites.size(); ++i) {
+			const Cite& c = doc.cites[i];
+			if (c.file != src_file || c.from_note != from_note) continue;
+			if (c.line < first_line || c.line >= first_line + static_cast<int>(lines.size())) continue;
+			here.push_back(static_cast<int>(i));
+		}
+		if (here.empty()) return md_html(lines, first_line);
+		vector<string> mod = lines;
+		// 从右往左替换原行，避免左侧长度变化影响右侧列号；占位符纯字母数字不会被 cmark 拆开。
+		g_cite_slots.clear();
+		for (size_t i = 0; i < lines.size(); ++i) {
+			vector<int> row;
+			for (int k : here) if (doc.cites[k].line == first_line + static_cast<int>(i)) row.push_back(k);
+			if (row.empty()) continue;
+			std::stable_sort(row.begin(), row.end(), [&](int a, int b) {
+				return doc.cites[a].col < doc.cites[b].col;
+			});
+			const string& raw = lines[i];
+			string work = raw;
+			vector<string> keys(row.size()), vals(row.size());
+			for (size_t j = 0; j < row.size(); ++j) {
+				keys[j] = "NWCITE" + std::to_string(j) + "QZ" + std::to_string(i) + "X";
+				while (raw.find(keys[j]) != string::npos) keys[j] += "Q";
+				vals[j] = cite_link_html(doc, ctx, row[j]);
+			}
+			vector<size_t> pos(row.size(), string::npos);
+			size_t back = string::npos;
+			bool all_ok = true;
+			for (int j = static_cast<int>(row.size()) - 1; j >= 0; --j) {
+				const Cite& c = doc.cites[row[j]];
+				size_t lim = (back == string::npos) ? work.size() : back;
+				size_t found = string::npos;
+				if (c.col >= 1 && c.col - 1 + c.token.size() <= lim &&
+				    work.compare(c.col - 1, c.token.size(), c.token) == 0)
+					found = c.col - 1;
+				else {
+					size_t p = 0, last = string::npos;
+					while (true) {
+						p = work.find(c.token, p);
+						if (p == string::npos || p + c.token.size() > lim) break;
+						last = p;
+						p += 1;
+					}
+					found = last;
+				}
+				if (found == string::npos) { all_ok = false; break; }
+				pos[j] = found;
+				back = found;
+			}
+			if (!all_ok) continue;
+			for (int j = static_cast<int>(row.size()) - 1; j >= 0; --j)
+				work = work.substr(0, pos[j]) + keys[j] + work.substr(pos[j] + doc.cites[row[j]].token.size());
+			mod[i] = work;
+			for (size_t j = 0; j < row.size(); ++j) g_cite_slots[keys[j]] = vals[j];
+		}
+		string html = md_html(mod, first_line);
+		g_cite_slots.clear();
+		return html;
+	}
+
+	// 同一目标可以有多个环境、多个版本的记录，不用最后一条覆盖前面的结果。
+	string test_records(const Document& doc, bool note, size_t idx) {
+		auto it = doc.results.find((note ? "n" : "c") + std::to_string(idx));
+		if (it == doc.results.end()) return "";
+		std::ostringstream out;
+		set<std::pair<string, string>> seen;
+		for (auto rit = it->second.rbegin(); rit != it->second.rend(); ++rit) {
+			const auto& r = *rit;
+			if (!seen.emplace(r.revision, r.environment).second) continue;
+			bool current = doc.revision == r.revision;
+			out << "<div class=\"test-record\" data-state=\"" << (current ? r.status : "unknown") << "\">"
+			    << (note ? "知识 " : "程序 ") << html_escape(note ? doc.notes[idx].title : doc.chunks[idx].name) << " · "
+			    << (current ? "本版" : doc.revision.empty() ? "版本未核对" : "版本不符 · 已过期")
+			    << " · " << html_escape(r.revision) << " · " << html_escape(r.environment)
+			    << " · " << r.status << " " << html_escape(r.detail) << "</div>";
+		}
+		return out.str();
+	}
+
+	// 索引和正文共用同一条查询。只展示相邻一条边的记录，保留实际运行的目标名。
+	string note_records(const Document& doc, size_t idx) {
+		set<std::pair<bool, size_t>> targets{{true, idx}};
+		for (const Relation& r : doc.relations) {
+			size_t a = relation_end(doc, r.src, r.src_ns, r.src_note, r.file);
+			size_t b = relation_end(doc, r.dst, r.dst_ns, r.dst_note, r.file);
+			if (a == SIZE_MAX || b == SIZE_MAX) continue;
+			if (r.src_note && a == idx) targets.emplace(r.dst_note, b);
+			if (r.dst_note && b == idx) targets.emplace(r.src_note, a);
+		}
+		string out;
+		for (const auto& target : targets) out += test_records(doc, target.first, target.second);
+		return out.empty() ? "<small class=\"test-missing\">测试 · 未提供记录</small>" : out;
+	}
+	string note_anchor(const Note& n, size_t idx) {
+		if (!n.id.empty()) return "block-" + n.id;
+		if (n.name.empty()) return "n-" + std::to_string(idx);
+		string id = "note-";
+		for (unsigned char ch : n.name) {
+			if (isalnum(ch) || ch == '-' || ch >= 128) id += ch;
+			else {
+				const char* hex = "0123456789abcdef";
+				id += '_'; id += hex[ch / 16]; id += hex[ch % 16];
+			}
+		}
+		return id;
+	}
+
+	string note_fields(const Document& doc, const Note& n) {
+		std::ostringstream out;
+		for (const auto& kv : n.fields)
+			out << "<span class=\"note-field\" data-field=\"" << html_escape(kv.first)
+			    << "\" data-value=\"" << html_escape(kv.second) << "\">"
+			    << html_escape(doc.field_types.at(kv.first).label) << " · " << html_escape(kv.second) << "</span>";
+		return out.str();
+	}
+	// note 卡：正文只在这一张卡里出现一次；反查与显式关联只是链接与位置，不复制正文。
+	string note_html(const Document& doc, const Ctx& ctx, size_t idx) {
+		const Note& n = doc.notes[idx];
+		string label = n.type;
+		auto v = doc.vocab.find(n.type);
+		if (v != doc.vocab.end()) label = v->second.label;
+		string anchor = "n-" + std::to_string(idx);
+		std::ostringstream out;
+		out << "<article class=\"note note-" << html_escape(n.syntax) << "\" id=\"" << anchor
+		    << "\" data-note-type=\"" << html_escape(n.type) << "\" data-note-id=\"" << html_escape(n.id) << "\">\n";
+		out << "<header class=\"note-head\"><span class=\"note-badge\">" << html_escape(label) << "</span>";
+		out << "<strong class=\"note-title\">" << html_escape(n.title) << "</strong>";
+		if (!n.name.empty() && n.name != n.title) out << "<code class=\"note-fullname\">" << html_escape(n.name) << "</code>";
+		if (!n.id.empty()) out << "<code class=\"note-bid\">^" << html_escape(n.id) << "</code>";
+		string stable = note_anchor(n, idx);
+		if (!n.id.empty() && find_note(doc, "#^" + n.id, {}, n.src_file) != idx)
+			stable = anchor;
+		out << "<a class=\"note-anchor\"" << (stable == anchor ? "" : " id=\"" + html_escape(stable) + "\"")
+		    << " href=\"#" << html_escape(stable) << "\" title=\"这条知识的固定地址\">#</a>";
+		out << "</header>\n";
+		out << note_fields(doc, n);
+		vector<string> body = note_body(doc, idx);
+		string body_html = md_html_cites(doc, ctx, body, n.body_begin, idx, n.src_file);
+		if (n.fold == "-") {
+			out << "<details class=\"note-fold\"><summary>展开正文</summary><div class=\"note-body\">"
+			    << body_html << "</div></details>\n";
+		} else {
+			out << "<div class=\"note-body\">" << body_html << "</div>\n";
+		}
+		// 显式领域关系（note → chunk / note → note）：端点按全名解析，关系名用作者声明的标签。
+		string rel_out;
+		for (const Relation& r : doc.relations) {
+			size_t s = relation_end(doc, r.src, r.src_ns, r.src_note, r.file);
+			if (s != idx || s == SIZE_MAX) continue;
+			// relation_end 对 note/chunk 共用下标空间，这里必须按 r.src_note 核对类型。
+			if (!r.src_note) continue;
+			string rl = r.rel == "->" ? "关联实现" : r.rel;
+			auto rt = doc.relation_types.find(r.rel);
+			if (rt != doc.relation_types.end()) rl = rt->second.label;
+			rel_out += "<span class=\"rel-pill\"><em>" + html_escape(rl) + "</em> ";
+			if (r.dst_note) {
+				size_t d = relation_end(doc, r.dst, r.dst_ns, true, r.file);
+				if (d != SIZE_MAX) {
+					auto h = ctx.note_href.find(d);
+					string href = h != ctx.note_href.end() ? h->second : ("#n-" + std::to_string(d));
+					rel_out += "<a href=\"" + html_escape(href) + "\">" + html_escape(doc.notes[d].title) + "</a>";
+				}
+			} else {
+				size_t d = relation_end(doc, r.dst, r.dst_ns, false, r.file);
+				if (d != SIZE_MAX) {
+					auto h = ctx.href.find(d);
+					string href = h != ctx.href.end() ? h->second : ("#c-" + std::to_string(d));
+					rel_out += "<a class=\"rel-chunk\" href=\"" + html_escape(href) + "\">&lt;&lt; " +
+					           html_escape(doc.chunks[d].name) + " &gt;&gt;</a>";
+				}
+			}
+			rel_out += "</span>";
+		}
+		// 反查：指向这条 note 的 cite（保留每个位置）+ 显式指向它的关系。
+		std::ostringstream back;
+		auto nc = ctx.note_cites.find(idx);
+		if (nc != ctx.note_cites.end()) {
+			for (size_t k : nc->second) {
+				const Cite& c = doc.cites[k];
+				string kw = c.kind == "soft" ? "提及" : (c.kind == "block" ? "块引用" : "引用");
+				string from;
+				if (c.from_note != SIZE_MAX && c.from_note < doc.notes.size()) {
+					from = "note《" + doc.notes[c.from_note].title + "》";
+				}
+				back << "<li><a href=\"" << html_escape(cite_href(ctx, c, k)) << "\">" <<
+				        html_escape(cite_origin_label(c)) << "</a> <small>" << kw <<
+				        (from.empty() ? "" : " · 来自 " + html_escape(from)) << "</small></li>";
+			}
+		}
+		for (const Relation& r : doc.relations) {
+			if (!r.dst_note) continue;
+			size_t d = relation_end(doc, r.dst, r.dst_ns, true, r.file);
+			if (d != idx) continue;
+			size_t s = relation_end(doc, r.src, r.src_ns, r.src_note, r.file);
+			if (s == SIZE_MAX) continue;
+			string rl = r.rel == "->" ? "关联" : r.rel;
+			auto rt = doc.relation_types.find(r.rel);
+			if (rt != doc.relation_types.end()) rl = rt->second.label;
+			string src_name = r.src_note ? doc.notes[s].name.empty() ? doc.notes[s].title : doc.notes[s].name
+			                            : doc.chunks[s].name;
+			back << "<li><small>关系 " << html_escape(rl) << " ← <a href=\""
+			     << html_escape(r.src_note ? ctx.note_href.at(s) : ctx.href.at(s)) << "\">"
+			     << html_escape(src_name) << "</a>" <<
+			        "（" << html_escape(r.file) << " 第 " << r.line << " 行）</small></li>";
+		}
+		if (!rel_out.empty()) out << "<div class=\"note-rel\">" << rel_out << "</div>\n";
+		out << note_records(doc, idx);
+		if (!back.str().empty())
+			out << "<div class=\"backlinks\"><div class=\"backlink-title\">反查 · 谁在引用或关联这条知识</div><ul>" <<
+			       back.str() << "</ul></div>\n";
+		out << "<div class=\"note-src\">出处：<code>" << html_escape(n.src_file) << " 第 " <<
+		       std::to_string(n.line) << " 行</code></div>\n</article>\n";
+		return out.str();
+	}
+
+	// chunk 卡下方的解释与提及：显式关联 note（跳 note 锚点，和 c-seq 不同）+ 散文引用位置。
+	string chunk_backlinks_html(const Document& doc, const Ctx& ctx, size_t idx) {
+		std::ostringstream notes, cites;
+		auto ci = ctx.chunk_in.find(idx);
+		if (ci != ctx.chunk_in.end()) {
+			for (const auto& pair : ci->second) {
+				size_t nidx = pair.first;
+				if (nidx >= doc.notes.size()) continue;
+				auto h = ctx.note_href.find(nidx);
+				if (h == ctx.note_href.end()) continue;
+				notes << "<a class=\"chunk-note-link\" href=\"" << html_escape(h->second) << "\">" <<
+				         html_escape(doc.notes[nidx].title) << "</a><span class=\"rel-tag\">" <<
+				         html_escape(pair.second) << "</span>";
+			}
+		}
+		auto cc = ctx.chunk_cites.find(idx);
+		if (cc != ctx.chunk_cites.end()) {
+			for (size_t k : cc->second) {
+				const Cite& c = doc.cites[k];
+				string kw = c.kind == "soft" ? "提及" : "引用";
+				cites << "<li><a href=\"" << html_escape(cite_href(ctx, c, k)) << "\">" <<
+				         html_escape(cite_origin_label(c)) << "</a> <small>" << kw << "</small></li>";
+			}
+		}
+		if (notes.str().empty() && cites.str().empty()) return string();
+		std::ostringstream out;
+		out << "<div class=\"chunk-backlinks\">";
+		if (!notes.str().empty()) out << "<div class=\"explained-by\"><span class=\"rel-title\">解释与关联</span>" << notes.str() << "</div>";
+		if (!cites.str().empty()) out << "<div class=\"cited-by\"><span class=\"rel-title\">正文引用（点击回到原句）</span><ul>" << cites.str() << "</ul></div>";
+		out << "</div>\n";
+		return out.str();
 	}
 ~@
 

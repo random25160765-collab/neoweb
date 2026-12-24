@@ -34,10 +34,18 @@ v3 的头一版把 v2 的 `nw init` 删了，理由三条，原文还在：
 
 ## 三、规矩
 
+[[ 初始化的边界 ]]<contract> @
+area 初始化;
 - `nw init [目录]`，目录可以不存在；
 - 先查全，再写第一个字节：任何一份已存在就整体失败，一个字节都不写。初始化只该在空处发生；
 - 模板编进二进制：装好的工具要能在空目录里立刻工作，不能回头去仓库里找模板；
 - 结束时打印 `接着：cd X && make`，把下一步交出去，不让人猜。
+~@
+
+[[ 初始化的边界 ]] -> << init >>;
+[[ 初始化的边界 ]] -> << templates.hpp >>;
+
+对照 [[发布预览]]，这里也要保护目录里原有的文件。初始化面对的是第一次写入，碰到已有的同名文件就停下来。预览要反复更新同一套页面，需要记住哪些名字是自己写过的。
 
 ## 四、模板：一份头文件，五段字节
 
@@ -112,7 +120,7 @@ file<hpp> templates @
 
 ## 六、`Makefile`：五条规则
 
-查、展开、跑、排版、清理。改完问候语再运行 `make web`，就能从 `weave/index.html` 读回第一篇。`find | sed` 那一行是本篇最难看的一处，但它必须有：路径里带空格时，`make` 会把一条路径切成两个词。
+查、展开、跑、排版、预览、清理。改完问候语再运行 `make web`，就能从 `weave/index.html` 读回第一篇；运行 `make serve` 则会先铺站、再起到 `http://localhost:8080/` 并盯着 `book/` 自动重渲染。`find | sed` 那一行是本篇最难看的一处，但它必须有：路径里带空格时，`make` 会把一条路径切成两个词。
 
 `check` 走 `nw tangle --check`：只读源、不写盘，退出码就是判定。
 
@@ -137,10 +145,14 @@ file<hpp> templates @
 	web: $(SRC)
 		@$(NW) weave -o weave $(SRC)
 
+	PORT ?= 8080
+	serve:
+		@$(NW) watch -p $(PORT) -o weave book
+
 	clean:
 		rm -rf tangle weave
 
-	.PHONY: all check run clean web
+	.PHONY: all check run clean web serve
 	)NWMK";
 	````
 ~@
@@ -205,6 +217,17 @@ file<hpp> templates @
 	- 散文在前，块在后。散文回答：为什么需要它、输入输出是什么、该注意哪一处。
 	- 产物里不留自我标注（"由 xxx 生成""请勿手改"）。产物就是产物。
 	- 散文与代码的信息差，就是这篇文档存在的理由——不要用中文把代码再念一遍。
+
+	## 解释与知识链接（可选）
+
+	- 给代码配一段解释：写 `[[ 名字 ]] @ … ~@`（知识 note）或 `[[ 名字 ]]<类型> @ … ~@`；同名 note 与 `<< 名字 >>= @` chunk 互不抢名。更短的连写是在 note 收尾行写 `~@ -> << 名字 >>= @`，并自动建立一条关联。
+	- 散文里 `[[名字]]` 链到解释（`*[[名字]]` 是弱提及），`<<名字>>` 链到实现，但不会增加实例或改产物；Obsidian `> [!task] 标题` 与 `> [!theorem]` 等 Callout 也会进知识索引，可在紧邻的下一行写 `^id` 供 `[[#^id]]` 引用。外部 `[[页面]]` 没有同名知识时保持原样、不告警。
+	- 显式关系先声明 `relation supersedes 取代;` 再写 `[[A]] supersedes [[B]];`，内建 `[[A]] -> <<B>>;` 不必声明。显式关系的端点写错或找不到会报错；`[[#^id]]` 找不到只警告。
+	- 在文档层写 `field status 进度;` 后，紧贴块头的 `status 待审;` 会成为字段。`view` 可以给 `prose`、`chunk` 和知识类型选择 `show`、`summary` 或 `fold`，再用 `类型 index;` 生成只读索引。
+	- `assert <<A>> independent <<B>>;` 检查 A 到 B 没有直接或间接的实例化路径。`review 关系名;` 选择复核的关联，`nw diff --text HEAD` 比较当前稿和最近提交。
+	- `nw weave --results 记录.tsv --revision 版本` 在 HTML 中附上外部运行记录。TSV 按版本、结果、环境、目标、可选说明排列，目标如 `<<测试>>`。版本号由运行者提供。
+	- 结构断言 `assert <<A>> uses <<B>> exactly 3;` 检查 A 对 B 的直接 chunk 实例次数；`nw tangle --check` 只检查不写盘。`relation verifies …` 只是作者关系，不代表测试已经跑过。
+	- 两版快照目录可用 `nw diff 旧目录 新目录` 比较（输出 JSON：篇目、标题、散文、note、chunk、接线与关系的新旧位置）；按身份比对，文件开头插空行不算改动。
 
 	细则见 `skills/nw.md`。
 

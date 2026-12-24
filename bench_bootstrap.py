@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+                                                #!/usr/bin/env python3
 """破点的基准：三种形状 × 两个命令，打一张表。
 
 跑法：

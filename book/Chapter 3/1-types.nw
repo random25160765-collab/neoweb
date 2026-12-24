@@ -22,6 +22,7 @@ v3 只剩五样，另加一样 v2 没有的：结束行号。少掉的那些不�
 file<hpp> nw @
 	<< 边界 >>
 	<< Line 与 Chunk >>
+	<< 知识与关系 >>
 	<< 树 >>
 	<< 错误 >>
 	<< 接口 >>
@@ -39,6 +40,7 @@ file<hpp> nw @
 	#ifndef NEOWEB_NW_H
 	#define NEOWEB_NW_H
 
+	#include <algorithm>   // sort：快照文件清单与结构差异
 	#include <cctype>      // isalnum：weave 生成锚点用
 	#include <cstdio>      // std::to_string 之外的零散用途
 	#include <filesystem>  // 建目录、拼路径
@@ -90,18 +92,112 @@ v2 靠字符串前缀（`\x01`、`\x02`）在文本里打标记，展开时再�
 
 `ns` 记在实例行上而不是 chunk 上，因为同一个 chunk 里可以有 `x:: … ~::` 把后续行切到别的命名空间。名字解析发生在写下的位置，不是定义的位置。
 
-## 四、树：dir、file、mount
+## 四、知识块、引用与关系
 
-树只有两种节点和一个挂载记录。
+知识块与程序块分表存放，所以 `[[ 问候 ]]` 与 `<< 问候 >>` 可以同名而互不覆盖。`Note` 记下作者声明的字段，并用两个行号圈出正文（`body_begin` 到 `body_end`），渲染时从原稿切出来；Callout 的正文行在区间里，去掉行首 `>` 就是正文。
+
+引用（`Cite`）与显式关系（`Relation`）也分开记。`Cite` 记录正文或知识块正文里每一次 `[[…]]` / `<<…>>` 的出现位置（文件、行、列），无名段落发出的引用同样落在这里；显式写下的 `[[A]] -> <<B>>;` 或 `[[A]] supersedes [[B]];` 进 `Relation`，它的两个端点不会进 `Cite`，因此不会多算两次正文引用。
+
+<< 知识与关系 >>= @
+	// 知识块：[[ 名字 ]] @、[[ 名字 ]]<类型> @、Obsidian Callout 三种写法归一到同一条记录。
+	struct Note {
+		string name;          // 全名（命名空间段用 :: 连接）；匿名 Callout 为空
+		string title;         // 显示标题：名字或 Callout 标题文字
+		string type = "note"; // "note" 或词汇 / Callout 声明的类型名
+		string id;            // Callout 的 ^id（不带 ^），可空
+		string fold;          // Callout 行首的 + 或 -；其余为空
+		string syntax;        // "native" 或 "callout"
+		string src_file;
+		int line = 0;         // 块头行号
+		int end_line = 0;     // ~@ 所在行（连写时与下一块头同行），或 Callout 末行 / ^id 行
+		map<string, string> fields;
+		int body_begin = 0;   // 正文第一行的源行号（1 基）
+		int body_end = 0;     // 正文最后一行的源行号；无正文时小于 body_begin
+	};
+
+	// 一次知识或程序引用/提及：出现在原稿哪一行的哪一列。
+	struct Cite {
+		string token;         // 原稿里的完整记号，如 "*[[问候]]"、"[[a|b]]"、"<< 问候 >>"
+		string target;        // 括号内的目标，如 "问候"、"#^id"、"words#^id"
+		string alias;         // | 后面的显示名（可空）
+		string target_kind;   // "note" 或 "chunk"
+		string kind;          // "hard" / "soft" / "block"（Obsidian 块引用）
+		vector<string> ns;    // 写这一行时的命名空间
+		string file;
+		int line = 0;
+		int col = 0;          // token 在原稿行里的 1 基字节列
+		size_t from_note = SIZE_MAX;  // 写在某知识块正文里时的下标；散文里为 SIZE_MAX
+	};
+
+	// 作者显式写下的有向关系：rel 为 "->"（知识关联）或 relation 声明的名字。
+	struct Relation {
+		string src, dst;          // 端点括号里的名字
+		vector<string> src_ns, dst_ns;
+		bool src_note = true;     // true 表示端点是 [[…]]，false 表示 <<…>>
+		bool dst_note = true;
+		string rel = "->";
+		string file;
+		int line = 0;
+	};
+
+	struct VocabItem {
+		string name;      // 类型名或关系名
+		string label;     // 人看的标签；空则用 name
+		string file;
+		int line = 0;
+	};
+
+	struct ViewRule {
+		string key;       // "prose" / "chunk" / 知识类型名
+		string mode;      // show / fold / summary / index
+	};
+
+	struct ViewDef {
+		string name;
+		vector<ViewRule> rules;
+		string file;
+		int line = 0;
+		int end_line = 0;
+	};
+
+	// 结构断言：沿 Neoweb 实例边检查直接引用或路径，不算目标语言函数调用。
+	struct Assertion {
+		string src, dst;
+		vector<string> src_ns, dst_ns;
+		string op = "uses";
+		int count = -1;       // >= 0 表示 exactly N；否则只要求直接实例化次数 >= 1
+		string file;
+		int line = 0;
+	};
+~@
+
+## 五、树：dir、file、mount
+
+树只有两种节点和一个挂载记录。`Document` 在原有程序表与物理树之外，并列放着知识块表（`notes` / `note_index`）、引用表、关系表、作者词汇表、阅读视图与结构断言。
 
 << 树 >>= @
 	<< 挂载的坐标 >>
 	<< 目录中的位置 >>
-	// 整份文档：一张表 + 两棵树。
+	// 整份文档：一张表 + 两棵树 + 知识索引。
 	// 表：全名 → 下标；物理树：dir 的挂载、file 的接线；清单树：book/part/essay。
+	struct TestRecord {
+		string revision, status, environment, detail;
+	};
 	struct Document {
 		vector<Chunk> chunks;
 		map<string, size_t> index;
+		vector<Note> notes;
+		map<string, size_t> note_index;   // 知识块全名 → notes 下标（只收有名 note）
+		vector<Cite> cites;
+		vector<Relation> relations;
+		map<string, VocabItem> vocab;           // 作者声明的知识类型 → 标签与出处
+		string revision;
+		map<string, vector<TestRecord>> results;
+		map<string, VocabItem> field_types;
+		set<string> review;
+		map<string, VocabItem> relation_types;  // 作者声明的关系名 → 标签与出处
+		vector<ViewDef> views;
+		vector<Assertion> asserts;
 		map<string, DirNode> dirs;
 		map<string, FileNode> files;
 		vector<Span> scope_marks;
@@ -225,7 +321,7 @@ v2 靠字符串前缀（`\x01`、`\x02`）在文本里打标记，展开时再�
 
 文件与目录也记着 `src_file` 与 `end_line`，理由与 chunk 相同：weave 要把它们按原文顺序摆回散文之间。它们和 chunk 一样，只知道自己写在哪一行，不知道自己在产物里的位置；位置由父目录的挂载决定。
 
-## 五、错误只要三样
+## 六、错误只要三样
 
 << 错误 >>= @
 	// 错误只带三样：哪个文件、第几行、什么错。
@@ -255,7 +351,7 @@ v2 靠字符串前缀（`\x01`、`\x02`）在文本里打标记，展开时再�
 
 警告也走这里，因为它们的归宿和错误一样：终端上的一行字。区别只在调用方怎么处理，错误决定退出码，警告不决定。
 
-## 六、接口
+## 七、接口
 
 声明按阶段排：工具、解析、综合、检查、展开、站点、命令行。顺序就是调用顺序。
 
@@ -276,15 +372,36 @@ v2 靠字符串前缀（`\x01`、`\x02`）在文本里打标记，展开时再�
 
 	// ---- 解析（parse.cpp）----
 	Document parse(const string& src, const string& file);
-	Document merge(vector<Document> docs);
+	void bind_fields(Document& doc, const string& root);
+	Document merge(vector<Document> docs, const string& root = "");
 	// 装配清单：parse --ast 的出口。JSON 是给机器与插件的，人读摘要由命令行自己拼。
 	string ast_json(const Document& doc);
+	// 知识引用解析：找到返回 notes 下标，找不到（或有歧义）返回 SIZE_MAX，不抛异常。
+	size_t find_note(const Document& doc, const string& target, const vector<string>& ns,
+	                 const string& src_file);
+	size_t cite_target(const Document& doc, const Cite& c);   // 按 target_kind 返回 notes 或 chunks 下标
+	vector<string> note_body(const Document& doc, size_t idx, const string& root = "");
+	// 原稿散文里的标题（level 1~6）与段落（level 0）区间：正文不复制进 AST，只记坐标与摘要。
+	struct ProseItem {
+		string file;
+		int line = 0;
+		int end = 0;
+		int level = 0;
+		string text;      // 标题文字（去 #）或段落全文（多行以 \n 连接）
+	};
+	vector<ProseItem> prose_items(const Document& doc, const string& root = "");
+	// 关系两端解析：src_note / dst_note 决定查知识表还是程序表；找不到返回 SIZE_MAX。
+	size_t relation_end(const Document& doc, const string& name, const vector<string>& ns,
+	                    bool is_note, const string& src_file);
+	size_t assert_chunk(const Document& doc, const string& name, const vector<string>& ns);
 
 	// ---- 综合（tangle.cpp）----
 	// 带 file/at_line：解析失败时要指回"写错的那一行"，而名字本身不知道自己写在哪。
 	string reference_name(const string& name, const vector<string>& ns);
 	size_t resolve(const Document& doc, const string& name, const vector<string>& ns,
 	               const string& file, int at_line);
+	// 两份书稿快照目录的结构化差异报告（JSON），只读，不写盘。
+	string diff_dirs(const string& olddir, const string& newdir, bool text);
 	struct OutputLine {
 		string text;
 		string src;
@@ -311,13 +428,14 @@ v2 靠字符串前缀（`\x01`、`\x02`）在文本里打标记，展开时再�
 
 	// ---- 站点（serve.cpp）----
 	// root 是已经铺好的那本 HTML；serve 不改一个字节。
-	int serve(const string& root, int port);
+	// on_idle 是两次请求之间的空闲钩子（watch 用它看源有没有变）；纯预览传空。
+	int serve(const string& root, int port, void (*on_idle)() = nullptr);
 
 	// ---- 命令行（main.cpp）----
 	int run(int argc, char** argv);
 ~@
 
-## 七、收尾
+## 八、收尾
 
 << 收尾 >>= @
 	}  // namespace nw

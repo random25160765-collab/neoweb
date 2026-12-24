@@ -329,6 +329,8 @@ v3 有七种头，七种模板。片段的作用不是省字，是**让作者每
 
 两条区域规则各带一个容器名（`meta.block.chunk.nw`、`meta.block.wire.nw`）：它们不是给颜色用的，是给解析层用的——解析层靠它分清"这一行在块里还是在文件接线里"。
 
+知识声明是例外，可以安全地做成 TextMate 区域：note 体里本来就是 Markdown（不是 C 大括号区域），收尾只认独立的 `~@` 行或 `~@ -> << … >>= @` 糖行；`vocabulary`、`view` 的项体同理。note 名字用 `entity.name.section.nw`，与程序块名字的 `entity.name.function.chunk.nw` 分开，语义着色器才不会把同名 note 当成 chunk。语义分词那边同步认得糖行：它在一行里关掉 note 又打开 chunk，分词器要把它当成新 chunk 的起点，不能把后面的 C 行留进上一个散文状态。
+
 << 生成器 >>= @
 	// 生成 syntaxes/nw.tmLanguage.json。用法（在仓库根）：node tangle/editor/tools/gen-grammar.js
 	const fs = require("fs");
@@ -365,6 +367,26 @@ v3 有七种头，七种模板。片段的作用不是省字，是**让作者每
 	// 否则 C 里的 `a << b | c` 会被当成三个引用。
 	const ref = `(?:^|\\|)([ \\t]*)(<<)([^<>\\n]+?)(>>)(?=[ \\t]*(?:\\|(?=[ \\t]*(?:<<|$))|$))`;
 
+	// 知识块头，名字和类型都可省略。
+	const noteHead = `^(\\s*)(\\[\\[)([^\\[\\]\\n]*?)(\\]\\])[ \\t]*(?:<[ \\t]*([A-Za-z_][\\w-]*)[ \\t]*>[ \\t]*)?(@)(\\s*)$`;
+	const noteCap = {
+	  begin: { name: "punctuation.definition.note.begin.nw" },
+	  end: { name: "punctuation.definition.note.end.nw" },
+	  name: { name: "entity.name.section.nw" }
+	};
+	// note 收尾也是 ~@；~@ -> << 名字 >>= @ 连写糖把同一行当关层与开层，同样要能收尾 note。
+	const noteUntil = {
+	  end: `^(\\s*)(~@)(?:[ \\t]*->[ \\t]*<<[^<>\\n]+>>[ \\t]*=?[ \\t]*@)?(\\s*)$`,
+	  endCaptures: { 2: { name: "keyword.control.chunk.terminator.nw" } }
+	};
+
+	// 词汇与视图块（文档层）：`vocabulary 名 @` / `view 名 @`，体到 ~@。
+	const vocabOpen = `^(\\s*)(vocabulary|view)([ \\t]+)([^\\s@;]+)([ \\t]*)(@)(\\s*)$`;
+	const relationDecl = `^(\\s*)(relation|field|review)([ \\t]+)(->|[\\w-]+)(?:([ \\t]+)([^;\\n]+?))?(;)(\\s*)$`;
+	const assertLine = `^(\\s*)(assert)([ \\t]+)(<<)([^<>\\n]+?)(>>)([ \\t]+)(uses|independent)([ \\t]+)(<<)([^<>\\n]+?)(>>)(?:([ \\t]+exactly[ \\t]+\\d+))?(;)(\\s*)$`;
+	const relLine = `^(\\s*)(\\[\\[[^\\[\\]\\n]+\\]\\]|<<[^<>\\n]+>>)([ \\t]+)(->|[\\w-]+)([ \\t]+)(\\[\\[[^\\[\\]\\n]+\\]\\]|<<[^<>\\n]+>>)(;)(\\s*)$`;
+	const calloutHead = `^(\\s*)(>)([ \\t]*)(\\[!([A-Za-z0-9_-]+)\\][+-]?)([^\\n]*)$`;
+
 	// 区域收尾：块与目录都用 ~@，所以两处共用这一个结束条件。
 	const until = {
 	  end: `^(\\s*)(~@)(\\s*)$`,
@@ -396,6 +418,16 @@ v3 有七种头，七种模板。片段的作用不是省字，是**让作者每
 	  }
 	};
 
+	const knowledgeRules = [
+	  { include: "#note" },
+	  { include: "#vocab" },
+	  { include: "#relationDecl" },
+	  { include: "#assertLine" },
+	  { include: "#relLine" },
+	  { include: "#calloutHead" },
+	  { include: "#citation" }
+	];
+
 	const repository = {
 	  namespace: {
 	    begin: nsOpen,
@@ -410,8 +442,43 @@ v3 有七种头，七种模板。片段的作用不是省字，是**让作者每
 	      { include: "#appendLine" },
 	      { include: "#mount" },
 	      { include: "#ref" },
+	      ...knowledgeRules,
 	      { include: "text.html.markdown" }
 	    ]
+	  },
+	  note: {
+	    name: "meta.block.note.nw",
+	    begin: noteHead,
+	    beginCaptures: { 2: noteCap.begin, 3: noteCap.name, 4: noteCap.end, 5: cap.type, 6: cap.mark },
+	    ...noteUntil,
+	    patterns: [{ include: "#citation" }, { include: "text.html.markdown" }]
+	  },
+	  vocab: {
+	    name: "meta.block.vocab.nw",
+	    begin: vocabOpen,
+	    beginCaptures: { 2: cap.mark, 4: cap.name, 6: cap.mark },
+	    ...until,
+	    patterns: [{ include: "text.html.markdown" }]
+	  },
+	  relationDecl: {
+	    match: relationDecl,
+	    captures: { 2: cap.mark, 4: cap.type, 7: cap.mark }
+	  },
+	  assertLine: {
+	    match: assertLine,
+	    captures: { 2: cap.mark, 4: cap.begin, 5: cap.name, 6: cap.end, 8: cap.mark, 10: cap.begin, 11: cap.name, 12: cap.end, 14: cap.mark }
+	  },
+	  relLine: {
+	    match: relLine,
+	    captures: { 2: "markup.underline.link.nw", 4: cap.mark, 6: "markup.underline.link.nw", 7: cap.mark }
+	  },
+	  calloutHead: {
+	    match: calloutHead,
+	    captures: { 2: cap.mark, 4: cap.type, 5: { name: "entity.name.section.nw" } }
+	  },
+	  citation: {
+	    match: `\\*?\\[\\[[^\\[\\]\\n]+?\\]\\]`,
+	    name: "markup.underline.link.nw"
 	  },
 	  chunk: {
 	    name: "meta.block.chunk.nw",
@@ -468,6 +535,7 @@ v3 有七种头，七种模板。片段的作用不是省字，是**让作者每
 	    { include: "#wireAdd" },
 	    { include: "#appendLine" },
 	    { include: "#ref" },
+	    ...knowledgeRules,
 	    { include: "#todo" },
 	    commentRule,
 	    { include: "text.html.markdown" }
@@ -718,8 +786,17 @@ v2 的块名里带产物路径（`<<src/sort.c: merge>>=`），所以语言是"�
 	  };
 
 	  for (let i = 0; i < lines.length; i += 1) {
+	    // 糖行也照常喂给 TextMate：它在 note 区域里把 note 关掉，stack 必须同步退出 note。
 	    const r = own.tokenizeLine(lines[i], stack);
 	    stack = r.ruleStack;
+	    // 与解析器一致的连写：`~@ -> << 名字 >>= @`（空格可省、`=` 可省）。
+	    const sugar = /^\s*~@[ \t]*->[ \t]*<<([^<>]+)>>[ \t]*=?[ \t]*@[ \t]*$/.exec(lines[i]);
+	    if (sugar) {
+	      await flush(i - 1);
+	      chunk = sugar[1].trim();
+	      depth = 1;
+	      continue;
+	    }
 	    const name = textOf(r, NAME, lines[i]);
 	    const isHead = has(r, MARK) && name && /^\s*<</.test(lines[i]);
 	    if (isHead && has(r, BEGIN) && lines[i].includes("=")) {
@@ -732,7 +809,8 @@ v2 的块名里带产物路径（`<<src/sort.c: merge>>=`），所以语言是"�
 	      await flush(i - 1);     // 整行的引用不是代码：tangle 会把被引的块展开到这儿
 	      continue;
 	    }
-	    if (has(r, TERM)) {
+	    // 糖打开的 chunk 不在 TextMate 的 chunk 区域里，收尾 ~@ 未必带 TERM scope：行级判据兜底。
+	    if (has(r, TERM) || lines[i].trim() === "~@") {
 	      await flush(i - 1);
 	      depth = Math.max(0, depth - 1);
 	      continue;

@@ -4,7 +4,7 @@
 
 第一条：双击打开会让浏览器把每一页当成独立文档，地址栏里是 `file:///…/1-types.html`，刷新一次就是重新读盘，而读者想要的是用一条 URL 走遍全书。第二条：`file://` 下的相对链接在个别浏览器里会触发沙箱警告，读者第一次看到会以为是这本书的问题。工具的产物不该逼人替它解释环境。
 
-所以 `serve` 很薄：把一个目录摆到回环地址上，只认 GET。它不改一个字节的 HTML，也不是部署服务器。
+所以 `serve` 很薄：把一个目录摆到回环地址上，只认 GET。它不改一个字节的 HTML，也不是部署服务器。重渲染不在 `serve` 里——那是 `watch` 通过空闲钩子（`on_idle`）做的事；`serve` 只管把磁盘上此刻的字节发出去，并保证浏览器刷新拿到的是刚写出的那一版，不是缓存里的上一版。
 
 ## 一、接线
 
@@ -12,6 +12,7 @@ file<cpp> serve @
 	<< serve 的头 >>
 	<< 一次请求 >>
 	<< 路径 >>
+	<< 预览目录页 >>
 	<< 一次回应 >>
 	<< 一次会话 >>
 	<< 循环 >>
@@ -26,7 +27,9 @@ file<cpp> serve @
 	#include "nw.hpp"
 
 	// 套接字只在这一篇出现：别的产物不需要知道这本书是怎么被摆出去的。
+	#include <chrono>
 	#include <netinet/in.h>
+	#include <poll.h>
 	#include <sys/socket.h>
 	#include <sys/time.h>
 	#include <unistd.h>
@@ -78,12 +81,54 @@ file<cpp> serve @
 ## 四、URL 到盘上的路径
 
 << 路径 >>= @
-	// URL → 盘上的路径。两件事必须做：去掉查询串、挡住 `..`。
+	string unquote(const string& s) {
+		auto hex = [](char c) -> int {
+			if (c >= '0' && c <= '9') return c - '0';
+			if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+			if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+			return -1;
+		};
+		string out;
+		for (size_t i = 0; i < s.size(); ++i) {
+			if (s[i] == '%' && i + 2 < s.size()) {
+				int h = hex(s[i + 1]), l = hex(s[i + 2]);
+				if (h >= 0 && l >= 0) {
+					int v = h * 16 + l;
+					if (v == 0) return string();   // NUL 会让路径在 c_str 处被截断
+					out += static_cast<char>(v);
+					i += 2;
+					continue;
+				}
+			}
+			out += s[i];
+		}
+		return out;
+	}
+
+	string url_quote(const string& s) {
+		static const char* digits = "0123456789ABCDEF";
+		string out;
+		for (unsigned char c : s) {
+			if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			    c == '-' || c == '_' || c == '.' || c == '~') {
+				out += static_cast<char>(c);
+			} else {
+				out += '%';
+				out += digits[c >> 4];
+				out += digits[c & 15];
+			}
+		}
+		return out;
+	}
+
+	// URL → 盘上的路径。先去掉查询串并做百分号解码，再挡住 `..`。
 	string path_of(const string& root, const string& url) {
 		string p = url;
 		size_t q = p.find('?');
 		if (q != string::npos) p = p.substr(0, q);
-		if (p.empty() || p == "/") p = "/index.html";
+		p = unquote(p);
+		if (p.empty() || p[0] != '/') return string();   // 解码出 NUL 或非法路径
+		if (p == "/") p = "/index.html";
 		if (p.find("..") != string::npos) return string();   // 空串 = 拒绝
 		if (p.back() == '/') p += "index.html";
 		return root + p;
@@ -102,11 +147,62 @@ file<cpp> serve @
 	}
 ~@
 
-`..` 一律拒。这一层不是权限系统，服务绑在回环地址上，本来只有本机能看到；它挡的是自己的手误：一份把 `href` 写成 `../../etc/passwd` 的稿子，应该在浏览器里得到 404，而不是真的把那个文件读出来发过去。判据是这一串东西永远不该出现在书的链接里，所以不必先解析再判断，出现即拒。
+`..` 一律拒，而且是在百分号解码之后查：`%2e%2e` 也不能绕过去。这一层不是权限系统，服务绑在回环地址上，本来只有本机能看到；它挡的是自己的手误：一份把 `href` 写成 `../../etc/passwd` 的稿子，应该在浏览器里得到 404，而不是真的把那个文件读出来发过去。判据是这一串东西永远不该出现在书的链接里，所以不必先解析再判断，出现即拒。
+
+`unquote` 顺手拒掉解码出来的 NUL 字节：C 字符串到 `\0` 为止，不挡住它，`/a.html%00.nw` 这类路径会让“检查的是一串、打开的是另一串”。目录页往外写链接时用配对的 `url_quote`，中文名与带空格的名字都能点得开。
 
 `charset=utf-8` 写在 `text/*` 上不是讲究：不写它，浏览器会按 locale 猜，中文页在英文系统上就会显示成方块。
 
-## 五、一次回应
+## 五、没有 `index.html` 时的目录页
+
+手上一堆现成的 HTML 不一定有 `index.html`：也许只是导出了几页，还没写目录页。这时敲 `/` 若只回一个 404，人会以为服务起错了。所以根路径（或 `/index.html`）在盘上找不到文件时，回一张列着当前目录里 `.html` 的小页；以后真放进了 `index.html`，它自然优先，这张兜底页就不再出现。
+
+<< 预览目录页 >>= @
+	string html_escape(const string& s) {
+		string out;
+		for (char c : s) {
+			if (c == '&') out += "&amp;";
+			else if (c == '<') out += "&lt;";
+			else if (c == '>') out += "&gt;";
+			else if (c == '"') out += "&quot;";
+			else out += c;
+		}
+		return out;
+	}
+
+	// 目录里没有 index.html 时的兜底页：列根目录下的 .html，按文件名排好。
+	string index_page(const string& root) {
+		vector<string> names;
+		std::error_code ec;
+		std::filesystem::directory_iterator it(root, ec), end;
+		while (!ec && it != end) {
+			std::error_code inner;
+			if (it->is_regular_file(inner) && !inner) {
+				string name = it->path().filename().string();
+				if (name.size() > 5 && name.compare(name.size() - 5, 5, ".html") == 0)
+					names.push_back(name);
+			}
+			it.increment(ec);
+		}
+		std::sort(names.begin(), names.end());
+		string body = "<!doctype html>\n<meta charset=\"utf-8\">\n<title>预览目录</title>\n"
+		              "<h1>预览目录</h1>\n";
+		if (names.empty()) body += "<p>目录里还没有 .html 页面，生成后刷新这里即可。</p>\n";
+		else {
+			body += "<ul>\n";
+			for (const string& name : names)
+				body += "<li><a href=\"" + url_quote(name) + "\">" + html_escape(name) + "</a></li>\n";
+			body += "</ul>\n";
+		}
+		return body;
+	}
+~@
+
+遍历目录用带 `error_code` 的重载和手动 `increment(ec)`，不用范围 for：范围 for 内部的 `++it` 会在文件被并发删掉时抛异常，而一张兜底索引页不该为“列到一半少了一个文件”掀翻整次请求。
+
+为什么不直接用 `python3 -m http.server`？除了它带 `Last-Modified`、支持条件请求导致重建后刷新还可能看到旧页之外，它的行为也不跟着这本书走。这里的 `serve` 自己只有一百来行，下一节就把“刷新永远拿新页”写进头里。
+
+## 六、一次回应
 
 << 一次回应 >>= @
 	string reason_of(int code) {
@@ -127,12 +223,13 @@ file<cpp> serve @
 		return true;
 	}
 
-	// 状态行 + 两个头 + 空行 + 正文。不发 Date、不发 Server：它们对读者没有意义。
+	// 状态行 + 头 + 空行 + 正文。不发 Date、不发 Server、不发 Last-Modified。
 	void respond(int fd, int code, const string& type, const string& body) {
 		std::ostringstream head;
 		head << "HTTP/1.1 " << code << ' ' << reason_of(code) << "\r\n"
 		     << "Content-Type: " << type << "\r\n"
 		     << "Content-Length: " << body.size() << "\r\n"
+		     << "Cache-Control: no-store\r\n"
 		     << "Connection: close\r\n\r\n";
 		send_all(fd, head.str() + body);
 	}
@@ -140,7 +237,9 @@ file<cpp> serve @
 
 `Content-Length` 是必须的，而且必须按字节算。`body.size()` 是字节，不是字符；中文页里一个"页"字三字节，按字符算会让浏览器认为正文被截断，于是一直等下去。表现是页面白屏，服务器日志里一切正常。
 
-## 六、一次会话
+`Cache-Control: no-store` 是开发预览的关键一条，而且连 `Last-Modified` 都不发。v2 到 v3 之间漏掉的正是它：页面每次重渲染都覆盖同名文件，如果浏览器拿启发式缓存或条件请求回了旧的副本，人刷新一下看到的还是改之前的页面，会对着新源码找旧 bug。`no-store` 让浏览器根本不存这一页，每次刷新都来拿磁盘上的新字节。这条头对纯静态 `serve` 和自动重渲染的 `watch` 同时生效。
+
+## 七、一次会话
 
 << 一次会话 >>= @
 	void handle(int fd, const string& root) {
@@ -155,12 +254,18 @@ file<cpp> serve @
 		int code = 200;
 		try {
 			if (path.empty())
-				body = "路径里有 ..：不提供\n", code = 404;
-			else if (!std::filesystem::is_regular_file(path))
-				body = "没有这一页：" + r.path + "\n", code = 404;
-			else
+				body = "路径不合法（含 .. 或编码问题）：不提供\n", code = 404;
+			else if (!std::filesystem::is_regular_file(path)) {
+				if (path == root + "/index.html")
+					body = index_page(root), type = "text/html; charset=utf-8";
+				else
+					body = "没有这一页：" + r.path + "\n", code = 404;
+			} else
 				body = read_file(path), type = content_type(path);
-		} catch (Error&) {
+		} catch (const Error&) {
+			code = 500;
+			body = "读不出来：" + path + "\n";
+		} catch (const std::exception&) {
 			code = 500;
 			body = "读不出来：" + path + "\n";
 		}
@@ -171,37 +276,58 @@ file<cpp> serve @
 	}
 ~@
 
-`read_file` 会抛，所以这里包一层：一个坏掉的符号链接不该让整台服务器退出。这和服务端软件里"捕获一切"的坏习惯不同，它捕获的边界是本次请求，一次会话的失败不影响下一次。
+`read_file` 抛的是 `Error`（它是独立结构体，不继承 `std::exception`），而 `is_regular_file` 这类文件系统调用抛的是 `std::filesystem_error`，所以两类都接：一个坏掉的符号链接不该让整台服务器退出。这和服务端软件里"捕获一切"的坏习惯不同，它捕获的边界是本次请求，一次会话的失败不影响下一次。
 
 请求日志打的是状态码，不是耗时。耗时要靠统计，统计要先有采样和基线；这里的读者是一个人，他要知道的只是点的那一页有没有被找到。
 
-## 七、循环
+## 八、循环
 
 << 循环 >>= @
-	// 串行处理本机预览。超时约束一次阻塞读写，整次连接仍可更长。
-	void loop_forever(int fd, const string& root) {
+	// 串行处理本机预览：有请求就接；每过 500ms 调一次 on_idle（watch 用它看源有没有变）。
+	// poll 只等监听 socket，连接内的读写另有 1 秒超时，不会无限卡住。
+	void loop_forever(int fd, const string& root, void (*on_idle)()) {
+		auto last_idle = std::chrono::steady_clock::now();
 		for (;;) {
-			int c = ::accept(fd, nullptr, nullptr);
-			if (c < 0) continue;   // EINTR 与惊群：跳过这一次，不结束服务
-			timeval timeout{1, 0};
-			::setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-			::setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-			handle(c, root);
-			::close(c);
+			pollfd p{fd, POLLIN, 0};
+			int r = ::poll(&p, 1, 500);
+			if (r < 0) {
+				if (errno == EINTR) continue;
+				continue;   // 单次 poll 失败不结束服务
+			}
+			if (r > 0 && (p.revents & POLLIN)) {
+				int c = ::accept(fd, nullptr, nullptr);
+				if (c < 0) continue;   // EINTR：跳过这一次，不结束服务
+				timeval timeout{1, 0};
+				::setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+				::setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+				handle(c, root);
+				::close(c);
+			}
+			// 放在循环末尾按真实间隔判断，而不是只在 poll 超时（r == 0）时调：
+			// 浏览器若每几十毫秒刷一次，poll 永远等不满 500ms，只认超时会让重渲染永远轮不上。
+			auto now = std::chrono::steady_clock::now();
+			if (on_idle && now - last_idle >= std::chrono::milliseconds(500)) {
+				last_idle = now;
+				on_idle();
+			}
 		}
 	}
 ~@
 
-单线程不是图省事，是因为它的语义说得清：状态只有当前这一次请求，不会有两条请求看见彼此的中间状态。换成线程池，先要引入的不是线程，而是什么可以共享的规则，而这里没有东西需要共享。
+这里把纯阻塞 `accept` 换成 `poll` 加 500ms 超时，是为了给 `watch` 留一个“没人点页面时也能醒来看看源文件”的口子。纯 `serve` 传进来的 `on_idle` 是空指针，每次循环只多一次时钟比较，行为与原来的静态服务完全一样。
 
-代价也说明白：一个客户端慢慢发请求，会把后面的人挡住。一个人也可能跑着会预先建连的浏览器。某条连接建好了却一直不发请求，就会挡住下一条。所以每次阻塞读写各等一秒，超时便结束这次会话。
+`on_idle` 的触发条件写成“距上次检查已过 500ms”，放在循环末尾，而不是塞进 `if (r == 0)`：一开始只认 `poll` 超时，结果一写“轮询 HTTP 直到新页面出现”的测试就死等超时——客户端刷得越勤，`poll` 越不超时，`watch` 反而永远不重渲染。计时到点就叫醒，请求稀疏时最多等半秒，请求密集时也照样每半秒看一次源。
 
-## 八、本体
+`poll` 而不是 `inotify`、也不另起后台线程：那样“服务”和“看源文件”是同一个循环里先后做的两件事，重渲染只在两次请求之间发生，不会改到一半被一个并发请求读到半页新、半页旧的文件，退出也只有信号这一处。
+
+单线程的代价也说明白：一个客户端慢慢发请求，会把后面的人挡住。所以连接内的阻塞读写各等一秒，超时便结束这次会话。
+
+## 九、本体
 
 << 本体 >>= @
 	}  // namespace
 
-	int serve(const string& root_in, int port) {
+	int serve(const string& root_in, int port, void (*on_idle)()) {
 		string root = root_in;
 		while (root.size() > 1 && root.back() == '/') root.pop_back();
 		if (!std::filesystem::is_directory(root))
@@ -219,21 +345,30 @@ file<cpp> serve @
 		addr.sin_family = AF_INET;
 		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);   // 只绑回环：预览是本机的事
 		addr.sin_port = htons(static_cast<uint16_t>(port));
-		if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0)
-			throw Error("nw", 0, "端口 " + std::to_string(port) + " 绑不上：" + std::strerror(errno));
-		if (::listen(fd, 16) < 0)
-			throw Error("nw", 0, string("listen 失败：") + std::strerror(errno));
+		if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+			string msg = "端口 " + std::to_string(port) + " 绑不上：" + std::strerror(errno);
+			if (errno == EADDRINUSE)
+				msg += "（先停掉占着它的进程：fuser -k " + std::to_string(port) +
+				       "/tcp，或用 -p 换个端口）";
+			::close(fd);
+			throw Error("nw", 0, msg);
+		}
+		if (::listen(fd, 16) < 0) {
+			string msg = string("listen 失败：") + std::strerror(errno);
+			::close(fd);
+			throw Error("nw", 0, msg);
+		}
 
-		std::cout << "http://127.0.0.1:" << port << "/ （Ctrl-C 结束）\n" << std::flush;
-		loop_forever(fd, root);
+		std::cout << "http://localhost:" << port << "/ （根目录 " << root << "，Ctrl-C 结束）\n" << std::flush;
+		loop_forever(fd, root, on_idle);
 		return 0;   // 到不了：上面那个循环只有信号能结束它
 	}
 
 	}  // namespace nw
 ~@
 
-`SO_REUSEADDR` 是为了重跑：上一次按 Ctrl-C 之后，端口会留在 `TIME_WAIT` 里几十秒；没有它，读者会看到"端口绑不上"，然后以为这个工具坏了。
+`SO_REUSEADDR` 是为了重跑：上一次按 Ctrl-C 之后，端口会留在 `TIME_WAIT` 里几十秒；没有它，读者会看到"端口绑不上"，然后以为这个工具坏了。端口真被别的进程占着时，报错把端口号和 `fuser -k` 那条命令一起印出来——只说 `Address already in use`，人还得自己去找是谁占着。
 
 绑 `INADDR_LOOPBACK` 而不是 `INADDR_ANY` 是一条安全默认：`INADDR_ANY` 会把整台机器的网卡都摆出去，而预览只需要自己看。要让同一局域网里的别人也看，得自己动手改，不该由默认值替人决定。
 
-那条地址由 `serve` 打印，不由调用方打印：只有这里知道 bind 有没有成功。
+那条地址由 `serve` 打印，不由调用方打印：只有这里知道 `bind` 有没有成功。印的是 `http://localhost:端口/`（监听仍绑在回环 `127.0.0.1` 上），直接复制到浏览器地址栏就能打开。

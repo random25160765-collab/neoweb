@@ -67,11 +67,11 @@ file<cpp> weave @
 	namespace {
 ~@
 
-## 三、切三股：读原篇
+## 三、按原稿切开：散文与四种片
 
 `Document` 里没有散文，这是有意为之：散文是原文的形状，AST 只该有结构。把散文复制进 AST，等于给同一段话造两份底本；解析器里改一个字，渲染出来就是另一个版本。
 
-weave 需要的只是每一块吃到哪一行。`line` 与 `end_line` 正是这两个端点（第三篇里那两个字段就是为这里加的），渲染时重读源文件、跳过块区，其余行按原顺序攒成散文段就够了。
+weave 需要的只是每一块吃到哪一行。`line` 与 `end_line` 正是这两个端点，渲染时重读源文件、跳过块区，其余行按原顺序攒成散文段。note（含 Callout）也作为一种片摆回原位，但它的正文行号单独记在 `body_begin` 与 `body_end`：渲染时调 `note_body` 按行号从原稿切出正文，不依赖 AST 里存一份文本。连写糖 `~@ -> << x >>= @` 让前一条 note 的结束行等于后一个 chunk 的起始行，所以切片用排好序的区间和已覆盖水位线，而不是一张起始行到块的表。
 
 要摆回去的块有四种，不止一种：`<< x >>= @` 是一块实现，`file ... @` 是一次接线，`dir ... @` 是一个目录的内容，`book ... @` 与 `part ... @` 是书的清单。四种都要按原文排进页面，尤其是接线：读者看接线就是在看这一页的顺序，不能糊成一段散文，而且 `file<hpp> nw @` 里的 `<hpp>` 会被浏览器当成标签。
 
@@ -79,65 +79,77 @@ weave 需要的只是每一块吃到哪一行。`line` 与 `end_line` 正是这�
 	// 一篇源被切成一段一段：散文段、一块实现、或者一次接线。
 	// 顺序就是原文顺序——weave 不重排，重排是作者在源里已经做过的事。
 	struct Piece {
-		enum Kind { Prose, Chunk, Wire } kind = Prose;
-		size_t idx = 0;          // Chunk：chunks 里的下标
+		enum Kind { Prose, Chunk, Wire, Note } kind = Prose;
+		size_t idx = 0;          // Chunk：chunks 下标；Note：notes 下标
 		string source;
 		string key = "";         // Wire：file 的键，或 dir 的名字
 		bool is_dir = false;     // Wire：接的是目录还是文件
 		bool is_list = false;    // Wire：book/part 的清单体（照原文排，没有实例）
-		int first = 0;           // Prose / Wire：第一行在源里的行号（1 基）
-		vector<string> lines;    // Prose / Wire：原文行，连空行一起留着
+		int first = 0;           // Prose / Wire / Note：首行在源里的行号（1 基；Note 为块头行）
+		vector<string> lines;    // Prose / Wire：原文行；Note：正文行（Callout 已剥 >）
 	};
 
-	// 按行读源：三种块挖出来，其余攒成散文段。
-	// 块的范围靠解析器记下的端点卡住：chunk 是 line ~ end_line，其余对象是一串 span。
+	// 按行读源：块挖出来，其余攒成散文段。
+	// 连写糖 `~@ -> << x >>= @` 会让 note 的结束行等于 chunk 的起始行，
+	// 所以不能再用 map<起始行, 块> 逐个跳：改成排好序的区间 + last_covered 水位线。
 	vector<Piece> read_source(const Document& doc, const string& src) {
 		vector<string> lines = split_lines(read_file(src));
 		int total = static_cast<int>(lines.size());
 		struct Block {
 			Piece piece;
+			int start = 0;
 			int end = 0;
 		};
-		map<int, Block> at;   // 块头行号 → 那一块
+		vector<Block> blocks;
 		for (size_t i = 0; i < doc.chunks.size(); ++i) {
 			const Chunk& c = doc.chunks[i];
 			if (c.src_file != src || c.line <= 0) continue;
 			Block b;
 			b.piece.kind = Piece::Chunk;
 			b.piece.idx = i;
+			b.start = c.line;
 			b.end = c.end_line > c.line ? c.end_line : c.line;
-			at[c.line] = b;
+			blocks.push_back(b);
+		}
+		for (size_t i = 0; i < doc.notes.size(); ++i) {
+			const Note& n = doc.notes[i];
+			if (n.src_file != src || n.line <= 0) continue;
+			Block b;
+			b.piece.kind = Piece::Note;
+			b.piece.idx = i;
+			b.start = n.line;
+			b.end = n.end_line > n.line ? n.end_line : n.line;
+			blocks.push_back(b);
 		}
 		<< 按来源剪开书页 >>
+		std::stable_sort(blocks.begin(), blocks.end(), [](const Block& a, const Block& b) {
+			return a.start < b.start;
+		});
 		vector<Piece> out;
-		vector<string> prose;
-		int prose_first = 0;
-		auto flush = [&]() {
-			if (prose.empty()) return;
+		int covered = 0;   // 已经排进页面的最后一个原稿行号
+		auto emit_prose = [&](int a, int b) {
+			if (b < a) return;
 			Piece p;
 			p.kind = Piece::Prose;
-			p.first = prose_first;
-			p.lines = prose;
-			out.push_back(p);
-			prose.clear();
-		};
-		for (int no = 1; no <= total; ++no) {
-			auto it = at.find(no);
-			if (it == at.end()) {
-				if (prose.empty()) prose_first = no;
-				prose.push_back(lines[no - 1]);
-				continue;
-			}
-			flush();
-			Piece p = it->second.piece;
-			int end = it->second.end;
-			p.first = no;
+			p.first = a;
 			p.source = src;
-			for (int k = no; k <= end && k <= total; ++k) p.lines.push_back(lines[k - 1]);
-			out.push_back(p);
-			no = end;   // 整块跳过：块里的行由那一块自己排，不再走散文
+			for (int k = a; k <= b && k <= total; ++k) p.lines.push_back(lines[k - 1]);
+			if (!p.lines.empty()) out.push_back(p);
+		};
+		for (const Block& b : blocks) {
+			if (b.start > covered) emit_prose(covered + 1, b.start - 1);
+			if (b.end > covered) {
+				Piece p = b.piece;
+				p.first = b.start;
+				p.source = src;
+				if (p.kind == Piece::Wire)
+					for (int k = std::max(b.start, covered + 1); k <= b.end && k <= total; ++k)
+						p.lines.push_back(lines[k - 1]);
+				out.push_back(p);
+				covered = std::max(covered, b.end);
+			}
 		}
-		flush();
+		emit_prose(covered + 1, total);
 		return out;
 	}
 ~@
@@ -152,8 +164,9 @@ weave 需要的只是每一块吃到哪一行。`line` 与 `end_line` 正是这�
 			b.piece.key = key;
 			b.piece.is_dir = is_dir;
 			b.piece.is_list = is_list;
+			b.start = sp.begin;
 			b.end = sp.end;
-			at[sp.begin] = b;
+			blocks.push_back(b);
 		}
 	};
 	for (const auto& kv : doc.files) {
@@ -230,11 +243,52 @@ cmark 给出的是一棵节点树。这里不再做一层自己的 AST，直接�
 		for (cmark_node* c = cmark_node_first_child(n); c; c = cmark_node_next(c)) md_inline(c, out);
 	}
 
-	string md_html(const vector<string>& lines) {
+	// 渲染当前段落时由 cite 占位符到 <a> HTML 的对照表：纯字母数字记号不会被 cmark 拆开，
+	// 渲染完这一段就清掉，不进任何全局缓存。
+	void math_text(const string& s, std::ostringstream& out);
+	map<string, string> g_cite_slots;
+	string math_segment(const string& s) {
+		std::ostringstream tmp;
+		math_text(s, tmp);
+		return tmp.str();
+	}
+	void emit_cited_text(const string& s, std::ostringstream& out) {
+		if (g_cite_slots.empty()) {
+			if (s.find('$') == string::npos) out << html_escape(s);
+			else out << math_segment(s);
+			return;
+		}
+		size_t at = 0;
+		while (at < s.size()) {
+			size_t best = string::npos;
+			string slot;
+			for (const auto& kv : g_cite_slots) {
+				size_t p = s.find(kv.first, at);
+				if (p < best) { best = p; slot = kv.first; }
+			}
+			if (best == string::npos) break;
+			string seg = s.substr(at, best - at);
+			if (seg.find('$') == string::npos) out << html_escape(seg);
+			else out << math_segment(seg);
+			out << g_cite_slots[slot];
+			at = best + slot.size();
+		}
+		if (at < s.size()) {
+			string seg = s.substr(at);
+			if (seg.find('$') == string::npos) out << html_escape(seg);
+			else out << math_segment(seg);
+		}
+	}
+
+	string md_html(const vector<string>& lines, int first) {
 		if (is_blank(join_lines(lines))) return string();
 		cmark_node* tree = md_tree(lines);
 		std::ostringstream out;
-		md_blocks(tree, out);
+		for (cmark_node* n = cmark_node_first_child(tree); n; n = cmark_node_next(n)) {
+			int line = first + cmark_node_get_start_line(n) - 1;
+			out << "<a class=\"passage\" id=\"p-" << line << "\"></a>";
+			md_block(n, out);
+		}
 		cmark_node_free(tree);
 		return out.str();
 	}
@@ -373,11 +427,7 @@ cmark 给出的是一棵节点树。这里不再做一层自己的 AST，直接�
 	void md_inline(cmark_node* n, std::ostringstream& out) {
 		string t = cmark_node_get_type_string(n);
 		if (t == "text") {
-			string s = inert(cmark_node_get_literal(n));
-			if (s.find('$') == string::npos)
-				out << html_escape(s);
-			else
-				math_text(s, out);
+			emit_cited_text(inert(cmark_node_get_literal(n)), out);
 			return;
 		}
 		if (t == "softbreak") { out << "\n"; return; }

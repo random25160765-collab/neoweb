@@ -4,7 +4,7 @@
 
 命令行只做三件事：认参数，分派，决定退出码。它不解析 `.nw`、不展开、不写盘，那些都在别的篇里。它还管着一件别处不管的事：命令敲下去之后必须有回应。
 
-五条命令：`tangle` 给编译器，`weave` 给读者，`parse` 给工具（插件与脚本看装配清单），`serve` 把 `weave` 的产物摆到浏览器里，`init` 给一个空目录铺出能跑的最小项目。前四条共享同一份源，只是出口不同；`init` 不读源，它写的是起点。
+七条命令：`tangle` 给编译器，`weave` 给读者，`parse` 给工具（插件与脚本看装配清单），`diff` 给审读改动的人（比较两份快照目录的结构差异），`serve` 把已经铺好的 HTML 目录摆到浏览器里，`watch` 一条命令完成“渲染整站、起到 `localhost`、源一改就重渲染”，`init` 给一个空目录铺出能跑的最小项目。前四条共享同一份源，只是出口不同；`diff` 读两份目录快照，`init` 不读源，它写的是起点。
 
 ## 一、接线
 
@@ -12,6 +12,7 @@ file<cpp> main @
 	<< main 的头 >>
 	<< 用法 >>
 	<< 参数 >>
+	<< 只读版本快照 >>
 	<< 分派 >>
 	<< init >>
 	<< run 本体 >>
@@ -23,6 +24,10 @@ file<cpp> main @
 `templates.hpp` 是 `init` 的五份模板，只有 `main.cpp` 用它，所以由这里 include：模板不是这个文件的边界，只是一段数据。
 
 << main 的头 >>= @
+	#include <cstdlib>
+	#include <cerrno>
+	#include <sys/wait.h>
+	#include <unistd.h>
 	#include "nw.hpp"
 	#include "templates.hpp"
 
@@ -38,24 +43,28 @@ file<cpp> main @
 
 不写"更多信息见别处"。把读者推去别处找答案，等于承认这段话说不清。
 
-五条命令的用法写在同一个串里，不按命令分开输出：敲错的时候想看到的是全貌，而不是"你敲的这一条怎么用"。开关各占一行，读的人自己挑。
+七条命令共用一页帮助。命令按用途排列，下面列出开关各自影响的阶段。
 
 << 用法 >>= @
 	// 用法串只回答两个问题：命令长什么样、每个开关改变什么。
 	const char* usage() {
 		return "用法：\n"
 		       "  nw tangle [--check] [-o 目录] [-d|--debug] 篇...\n"
-		       "  nw weave  [-o 目录] [-m|--markdown] 篇...\n"
+		       "  nw weave  [-o 目录] [-m|--markdown] [--results 记录.tsv --revision 版本] 篇...\n"
 		       "  nw parse  [--ast] 篇...\n"
+		       "  nw diff   [--text] 旧目录或版本 [新目录或版本]\n"
 		       "  nw serve  [-p 端口] [目录]\n"
+		       "  nw watch  [-p 端口] [-o 目录] [篇或目录…]\n"
 		       "  nw init   [目录]\n"
 		       "\n"
+		       "  --results TSV   weave / watch 读取测试记录，--revision 指定当前版本\n"
+		       "  --text          diff 输出分组摘要，默认输出 JSON\n"
 		       "  --check      只检查、不写盘；引用错了这里就报，退出码由它决定\n"
-		       "  -o 目录      产物写到哪里（默认当前目录）\n"
+		       "  -o 目录      产物写到哪里（tangle / weave 默认当前目录，watch 默认 weave）\n"
 		       "  -d, --debug  产物里插 #line，让编译错误指回 .nw\n"
 		       "  -m, --markdown  weave 出 markdown（镜像书的目录），默认出 HTML\n"
 		       "  --ast        parse 输出装配清单（JSON），默认只报一行摘要\n"
-		       "  -p 端口      服务端口（默认 8080）\n";
+		       "  -p 端口      服务端口（serve / watch 默认 8080）\n";
 	}
 ~@
 
@@ -63,7 +72,9 @@ file<cpp> main @
 
 v3 的 `weave` 不再有 `-b`：书的目录是源里的 `book` 结构，跟着 AST 一起进来。少一个开关不只省事，还少了一条必须同步的旁路。v2 里 `-b` 指的那份 `book.yaml` 是 tangle 的产物，`weave` 之前必须先生成它一次；两处各存一份顺序，改一处忘一处，页序与装配序就会不一致。
 
-`parse` 是新增的一条：它只读源、并表、把结果交出去。`--ast` 给机器（JSON），不带开关时给人一行摘要。有了它，插件的语法树、构建脚本的依赖表，以及"这本书收了哪几篇"这类问题，都不必先跑一遍 `tangle` 再回头看磁盘。
+`parse` 是新增的一条：它只读源、并表、把结果交出去。`--ast` 给机器（JSON），不带开关时给人一行摘要。有了它，插件的语法树、构建脚本的依赖表，以及"这本书收了哪几篇"这类问题，都不必先跑一遍 `tangle` 再回头看磁盘。`parse` 不做接线检查（不要求 `dir top`），所以只有知识块的小书也能直接导出 AST 核对 `notes`、`cites` 与 `relations`；语法错与跨篇重名仍在解析和并表阶段报出。
+
+`diff` 读快照目录或 Git 版本（不要求调用方先展开产物）：能按 `book` 合并就按书合并，没有 `book` 的目录按目录内 `.nw` 宽松合并。报告按对象身份比，行号偏移不算修改，正常比完即使发现差异退出码也是 0；目录不存在或源解析失败才非零退出。
 
 ## 四、参数：手写一遍就够
 
@@ -74,12 +85,17 @@ v3 的 `weave` 不再有 `-b`：书的目录是源里的 `book` 结构，跟着 
 - `-o`、`-p` 各吃掉下一个词；
 - `-d` / `--debug`、`-m` / `--markdown`、`--ast` 是开关；
 - 其余以 `-` 开头的报错，不当文件。把 `-x` 当文件名读，报错会变成"打不开文件 -x"，把错怪到文件系统头上；
-- 其余都是输入（篇路径，或 `serve` 的目录）。
+- 其余都是输入（篇路径；`serve` 的目录；`watch` 的篇路径或收 `.nw` 的目录）。
+
+`Options` 多记一个 `out_given`：只为 `watch` 区分“没给 `-o`（默认写 `weave/`）”和“明给了 `-o .`（写当前目录）”，别的命令不关心，照旧用 `outdir` 原默认值。
 
 << 参数 >>= @
 	struct Options {
 		string command;
 		string outdir = ".";
+		string results, revision;
+		bool text = false;
+		bool out_given = false;  // 是否显式给过 -o（watch 据此默认落到 weave/）
 		int port = 8080;
 		bool debug = false;
 		bool markdown = false;   // weave 的出口：默认 HTML，-m 换 markdown
@@ -92,7 +108,7 @@ v3 的 `weave` 不再有 `-b`：书的目录是源里的 `book` 结构，跟着 
 		return cmd == "-h" || cmd == "--help" || cmd == "help";
 	}
 
-	// 手写解析：六个开关、两个取值，撑不起一个 getopt 依赖。
+	// 取值紧跟开关。diff 的 --text 与 weave 的记录参数只在各自的命令上出现。
 	Options read_args(int argc, char** argv) {
 		if (argc < 2) throw Error("nw", 0, "缺少子命令");
 		Options o;
@@ -103,6 +119,7 @@ v3 的 `weave` 不再有 `-b`：书的目录是源里的 `book` 结构，跟着 
 			if (a == "-o" || a == "--out") {
 				if (i + 1 >= argc) throw Error("nw", 0, "-o 后面要跟一个目录");
 				o.outdir = argv[++i];
+				o.out_given = true;
 			} else if (a == "-p" || a == "--port") {
 				if (i + 1 >= argc) throw Error("nw", 0, "-p 后面要跟一个端口");
 				string v = argv[++i];
@@ -119,6 +136,11 @@ v3 的 `weave` 不再有 `-b`：书的目录是源里的 `book` 结构，跟着 
 				o.debug = true;
 			} else if (a == "-m" || a == "--markdown") {
 				o.markdown = true;
+			} else if (a == "--text" && o.command == "diff") {
+				o.text = true;
+			} else if ((a == "--results" || a == "--revision") && (o.command == "weave" || o.command == "watch")) {
+				if (++i >= argc || !*argv[i]) throw Error("nw", 0, a + " 缺少参数");
+				(a == "--results" ? o.results : o.revision) = argv[i];
 			} else if (a == "--ast") {
 				o.ast = true;
 			} else if (a == "--check") {
@@ -139,14 +161,94 @@ v3 的 `weave` 不再有 `-b`：书的目录是源里的 `book` 结构，跟着 
 
 报错里的文件名写的是 `nw`，不是空串：`where()` 拼出来就是 `nw: 缺少子命令`，和系统里其他命令同一个口吻。空串会拼出一个以冒号开头的句子，读者第一眼看到的是标点。
 
-## 五、分派：五条命令，三个退出码
+## 五、分派：七条命令，三个退出码
 
-其余四条的分派都只有四步：读全部篇，并成一份文档，调对应的阶段，报一句数量。`tangle`、`weave`、`parse` 前两步完全一样，同一份源，三个出口。`init` 不读源，所以在 `load` 之前就分派出去了。
+其余几条的分派都很短：读全部篇，并成一份文档，调对应的阶段，报一句数量或打印 JSON。`tangle`、`weave`、`parse` 前两步完全一样，同一份源，三个出口。`diff` 把两端整理成目录再交给 `diff_dirs`；`init` 不读源，所以在 `load` 之前就分派出去了。`watch` 是 `weave` 外面的一层循环：先 `weave` 一次、起服务，再在空闲时看源有没有变，变了就整站重来。
 
 并表的顺序不归命令行管：命令行只给"有哪些篇"，顺序由书里的 `book` 结构定。这与 v2 相反。v2 说传进来的顺序就是并表的顺序，于是篇的先后藏在构建脚本里，第二次调整就没人记得它藏在哪。v3 把顺序放回源：构建脚本给的是一堆文件，书给的是次序。
 
+### 从版本读书
+
+`nw diff HEAD~1` 的另一端是当前工作目录。想看两个历史时刻，可以把两个参数都写成版本。目录与版本同名时优先取目录。
+
+这里有一条很容易漏掉的约束。正在改写一章时，读者多半还有未提交的稿子。切换分支会碰到它们。我们只让 Git 报出树里的名字和对象编号，按需取出普通文件的内容。路径中的空格、换行由 NUL 分隔保住，参数直接交给 Git。两边一旦变成了目录，后面的比较就共用了。
+
+<< 只读版本快照 >>= @
+	string git_read(vector<string> args) {
+		vector<char*> argv;
+		for (string& arg : args) argv.push_back(arg.data());
+		argv.push_back(nullptr);
+		int fd[2];
+		if (::pipe(fd)) throw Error("git", 0, "无法建立管道");
+		pid_t child = ::fork();
+		if (child < 0) {
+			::close(fd[0]); ::close(fd[1]);
+			throw Error("git", 0, "无法启动 git");
+		}
+		if (child == 0) {
+			::close(fd[0]);
+			if (::dup2(fd[1], STDOUT_FILENO) < 0) ::_exit(127);
+			if (fd[1] != STDOUT_FILENO) ::close(fd[1]);
+			::execvp("git", argv.data());
+			::_exit(127);
+		}
+		::close(fd[1]);
+		char buf[8192];
+		string data;
+		ssize_t n;
+		while ((n = ::read(fd[0], buf, sizeof buf)) != 0) {
+			if (n < 0 && errno == EINTR) continue;
+			if (n < 0) break;
+			data.append(buf, n);
+		}
+		::close(fd[0]);
+		int status;
+		pid_t done;
+		do { done = ::waitpid(child, &status, 0); } while (done < 0 && errno == EINTR);
+		if (n < 0 || done != child || !WIFEXITED(status) || WEXITSTATUS(status))
+			throw Error("git", 0, "读取版本失败，请检查快照目录或 Git 版本");
+		return data;
+	}
+
+	struct Snapshot {
+		string root;
+		bool temporary = false;
+		Snapshot(const Snapshot&) = delete;
+		Snapshot& operator=(const Snapshot&) = delete;
+		explicit Snapshot(const string& arg) : root(arg) {}
+		~Snapshot() {
+			std::error_code ec;
+			if (temporary) std::filesystem::remove_all(root, ec);
+		}
+		void prepare() {
+			namespace fs = std::filesystem;
+			if (fs::is_directory(root)) return;
+			string tree = trim(git_read({"git", "rev-parse", "--verify", "--end-of-options", root + "^{tree}"}));
+			string listing = git_read({"git", "ls-tree", "-rz", "--full-tree", tree});
+			root = (fs::temp_directory_path() / "neoweb-diff-XXXXXX").string();
+			if (!::mkdtemp(root.data())) throw Error(root, 0, "不能建立快照");
+			temporary = true;
+			std::istringstream input(listing);
+			string row;
+			while (std::getline(input, row, '\0')) {
+				size_t tab = row.find('\t');
+				if (tab == string::npos || !has_prefix(row, "100")) continue;
+				fs::path name = row.substr(tab + 1);
+				if (name.extension() != ".nw" || name.is_absolute()) continue;
+				for (const auto& part : name)
+					if (part == ".." || part == ".") throw Error(name.string(), 0, "快照路径不合法");
+				size_t p = row.rfind(' ', tab);
+				string id = row.substr(p + 1, tab - p - 1);
+				fs::path file = fs::path(root) / name;
+				fs::create_directories(file.parent_path());
+				write_file(file.string(), git_read({"git", "cat-file", "blob", id}));
+			}
+		}
+	};
+~@
+
 << 分派 >>= @
-	// 三条命令共用前两步：读全部篇、并成一份文档。
+	// tangle / weave / parse 共用前两步：读全部篇、并成一份文档。
 	// 顺序不在这里决定：merge 只认 book 的先序，命令行给的是"有哪些篇"。
 	Document load(const Options& o) {
 		vector<Document> docs;
@@ -185,14 +287,52 @@ v3 的 `weave` 不再有 `-b`：书的目录是源里的 `book` 结构，跟着 
 		return 0;
 	}
 
-	// weave 不再读第二份文件：书的目录是 AST 的一部分（源里的 book 结构），
-	// 这里只把定义树展开成渲染树。
+	// 页序只取自书稿。可选的测试记录不参与装配。
+	// 外部记录只作数据读取。用全名分开同名的知识块与程序块。
+	void load_results(Document& doc, const Options& o) {
+		if (o.results.empty()) return;
+		if (o.markdown) throw Error("nw", 0, "--results 仅用于 HTML");
+		doc.revision = o.revision;
+		int no = 0;
+		for (const auto& line : split_lines(read_file(o.results))) {
+			++no;
+			if (trim(line).empty() || has_prefix(line, "#")) continue;
+			string cell;
+			std::istringstream in(line);
+			vector<string> cells;
+			while (std::getline(in, cell, '\t')) cells.push_back(trim(cell));
+			if (cells.size() < 4 || cells.size() > 5 || cells[0].empty() || cells[2].empty() ||
+			    !set<string>{"pass", "fail", "skip", "error"}.count(cells[1]))
+				throw Error(o.results, no, "TSV 需要版本、pass/fail/skip/error、运行环境、目标、可选说明");
+			const string& target = cells[3];
+			bool note = has_prefix(target, "[[");
+			if (target.size() < 5 || (!note && !has_prefix(target, "<<")) ||
+			    target.substr(target.size() - 2) != (note ? "]]" : ">>"))
+				throw Error(o.results, no, "测试记录需要 [[知识块]] 或 <<程序块>>");
+			string name = trim(target.substr(2, target.size() - 4));
+			size_t idx = relation_end(doc, name, {}, note, "");
+			if (idx == SIZE_MAX) throw Error(o.results, no, "找不到测试记录目标：" + target);
+			string key = (note ? "n" : "c") + std::to_string(idx);
+			doc.results[key].push_back({cells[0], cells[1], cells[2], cells.size() > 4 ? cells[4] : ""});
+		}
+	}
 	int cmd_weave(const Options& o) {
 		if (o.files.empty()) throw Error("nw", 0, "weave 没有输入文件");
 		Document doc = load(o);
+		load_results(doc, o);
 		Book book = build_book(doc);
 		int n = o.markdown ? weave_md(doc, book, o.outdir) : weave(doc, book, o.outdir);
 		std::cout << "写出 " << n << " 页\n";
+		return 0;
+	}
+
+	// 读两份快照。差异留给读者判断，比对成功返回 0。
+	int cmd_diff(const Options& o) {
+		if (o.files.empty() || o.files.size() > 2) throw Error("nw", 0, "用法：nw diff [--text] 旧目录或版本 [新目录或版本]");
+		Snapshot a(o.files[0]), b(o.files.size() == 1 ? "." : o.files[1]);
+		a.prepare();
+		b.prepare();
+		std::cout << diff_dirs(a.root, b.root, o.text);
 		return 0;
 	}
 
@@ -203,6 +343,100 @@ v3 的 `weave` 不再有 `-b`：书的目录是源里的 `book` 结构，跟着 
 		if (o.files.size() > 1) throw Error("nw", 0, "serve 只接一个目录");
 		return serve(root, o.port);
 	}
+
+	// ---- watch：weave 外的一层循环（一条命令把源映射到 localhost）----
+
+	// 监视输入：位置参数原样留着（可能是目录，目录里以后新增的 .nw 也要算），输出目录与上次快照另记。
+	Options WATCH_OPTIONS;
+	vector<string> WATCH_INPUTS;
+	string WATCH_OUT = "weave";
+	vector<std::pair<string, std::filesystem::file_time_type>> WATCH_SNAP;
+
+	bool ends_nw(const string& s) {
+		return s.size() > 3 && s.compare(s.size() - 3, 3, ".nw") == 0;
+	}
+
+	// 把输入里的目录展开成 .nw 清单，和显式给定的篇一起排序去重：篇目增删也能被快照看出来。
+	vector<string> watch_sources() {
+		vector<string> files;
+		for (const string& in : WATCH_INPUTS) {
+			std::error_code ec;
+			if (std::filesystem::is_directory(in, ec)) {
+				std::filesystem::recursive_directory_iterator it(in, ec), end;
+				while (!ec && it != end) {
+					std::error_code inner;
+					if (it->is_regular_file(inner) && !inner && ends_nw(it->path().string()))
+						files.push_back(it->path().lexically_normal().string());
+					it.increment(ec);
+				}
+			} else {
+				files.push_back(std::filesystem::path(in).lexically_normal().string());
+			}
+		}
+		std::sort(files.begin(), files.end());
+		files.erase(std::unique(files.begin(), files.end()), files.end());
+		return files;
+	}
+
+	// 快照 = 每篇路径配它的 mtime。比单看“最大 mtime”多抓到两件事：新增/删掉一篇，或把文件改回旧时间戳。
+	vector<std::pair<string, std::filesystem::file_time_type>> watch_snapshot(vector<string> files) {
+		if (!WATCH_OPTIONS.results.empty()) files.push_back(WATCH_OPTIONS.results);
+		vector<std::pair<string, std::filesystem::file_time_type>> out;
+		for (const string& f : files) {
+			std::error_code ec;
+			auto t = std::filesystem::last_write_time(f, ec);
+			if (ec) t = std::filesystem::file_time_type::min();
+			out.emplace_back(f, t);
+		}
+		return out;
+	}
+
+	<< 发布预览 >>
+
+	void render_watch() {
+		vector<string> files = watch_sources();
+		// 先记这次看到的快照：渲染失败也记，否则一份写坏的源会让它每半秒重试刷满终端。
+		WATCH_SNAP = watch_snapshot(files);
+		try {
+			if (files.empty()) throw Error("nw", 0, "watch 没有找到 .nw 源文件");
+			vector<Document> docs;
+			for (const string& f : files) docs.push_back(parse(read_file(f), f));
+			Document doc = merge(std::move(docs));
+			load_results(doc, WATCH_OPTIONS);
+			Book book = build_book(doc);
+			int n = publish_watch(doc, book);
+			std::cout << "已写出 " << n << " 页到 " << WATCH_OUT << "\n" << std::flush;
+		} catch (Error& e) {
+			// 半成品不赶人出预览：错误打到 stderr，旧页面和端口都继续守着。
+			std::cerr << "重渲染跳过（服务继续）：" << e.where() << "\n" << std::flush;
+		} catch (const std::exception& e) {
+			std::cerr << "重渲染跳过（服务继续）：" << e.what() << "\n" << std::flush;
+		}
+	}
+
+	// 服务空闲时由 serve 的循环调进来：快照变了才整站重来。
+	void watch_idle() {
+		if (watch_snapshot(watch_sources()) == WATCH_SNAP) return;
+		std::cout << "源变了，重渲染…\n" << std::flush;
+		render_watch();
+	}
+
+	int cmd_watch(const Options& o) {
+		if (o.markdown) throw Error("nw", 0, "watch 预览的是 HTML 站，不接 -m");
+		WATCH_OPTIONS = o;
+		WATCH_INPUTS = o.files;
+		if (WATCH_INPUTS.empty()) {
+			// 不给参数时，有 book/ 就收整本书——与 Makefile 里 find book -name '*.nw' 对齐。
+			if (!std::filesystem::is_directory("book"))
+				throw Error("nw", 0, "watch 没有输入：给 .nw 篇或目录（如 nw watch book/）");
+			WATCH_INPUTS.push_back("book");
+		}
+		WATCH_OUT = o.out_given ? o.outdir : string("weave");
+		render_watch();
+		// 首次渲染若因源写错而失败，也先确保目录存在：空目录有目录兜底页，改好后刷新即出新书。
+		std::filesystem::create_directories(WATCH_OUT);
+		return serve(WATCH_OUT, o.port, watch_idle);
+	}
 ~@
 
 `--check` 不是第二个开关，是第二条出口。它和 `tangle` 共用同一段 `check`：查不出来的错，写盘时也不会冒出来；写盘时才冒出来的错，说明判据有两处，而那种分叉正是这段代码要避免的。`-o` 与 `--check` 同时给时被忽略：干跑不产生位置，指一个目录给它没有意义。
@@ -211,7 +445,9 @@ v3 的 `weave` 不再有 `-b`：书的目录是源里的 `book` 结构，跟着 
 
 打印的是数量，不是一份清单：铺盘的结果是一棵树，逐个报路径会把终端刷成一份目录树；而"一个都没写"这种需要警觉的情况，数量已经说完了。`weave` 报"页"不报"文件"：它写的是给人看的页，和 `tangle` 的产物不是一类东西。
 
-`serve` 的根目录默认是 `weave`，看上去像不该有的默契，但它对得上默认的工作流：`weave` 默认就输出到当前目录下的 `weave/`，而 `serve` 最常见的用途是把我刚铺好的那本书打开看看。真换了目录，命令行会明说。
+`serve` 的根目录默认是 `weave`，看上去像不该有的默契，但它对得上默认的工作流：`serve` 最常见的用途是把我刚铺好的那本书打开看看。真换了目录，命令行会明说。若手上连 HTML 还没生成，或者想边改 `.nw` 边看页面，就用 `watch`：它就是 v2 那条 `nw watch [端口] [目录]` 在 v3 的接法——不再读 `book.yaml`（v3 的目录本来就在源的 `book` 结构里），端口改走统一的 `-p`（默认 8080），输出目录默认 `weave/`，位置参数给篇或目录；不给位置参数时，若当前目录有 `book/` 就收它下面全部 `.nw`，所以裸敲一句 `nw watch` 就能预览整本书。目录展开出来的路径是相对调用目录的形态（`book/main.nw`），与 Makefile 里 `find book -name '*.nw'` 给出的完全一致；`merge` 按这个字符串核对 `essay`，所以 `essay` 里也写同一形态（如 `essay book/main.nw;`，与 `nw init` 生成的模板一致），不要写成裸的 `essay main.nw;` 再指望目录参数替它补前缀。
+
+`watch` 的重渲染放在 `serve` 的空闲钩子里，而不是另起线程，有三个直接的好处。第一，重渲染只发生在两次请求之间，不会有请求读到写了一半的 HTML。第二，每次先在内存里走完 `parse → merge → build_book` 才动磁盘：源写坏时错误打到 `stderr`、旧页面原样留着、端口继续守着，改回正确后下一次空闲（半秒内）自动出新页，不用人手动重启。第三，快照记的是“排序后每篇路径 + 各自 mtime”，所以改内容、加一篇、删一篇都能触发；不解析依赖关系只整站重来，是因为几十页的一本书重渲染极快，漏更新一次的代价比省下的时间贵得多。
 
 退出码只有三种：
 
@@ -222,6 +458,62 @@ v3 的 `weave` 不再有 `-b`：书的目录是源里的 `book` 结构，跟着 
 | 2 | 敲错了（子命令、开关、用法） | 改调用的那一行 |
 
 分开的理由是构建脚本要据此判断是谁的问题。混成一个码，调用方只能去正则匹配错误文本，而那串文本是会变的中文。
+
+### 删去一篇时，什么可以跟着删
+
+> [!case] 输出目录里的另一份笔记
+> area 预览;
+> 把两篇文章排到 `weave/`，再把自己的校读笔记放进 `weave/personal/notes.md`。删去乙篇后刷新。读者希望 `b.html` 消失，笔记还在。如果直接清空输出目录，这两个要求只满足了一个。
+^watch-neighbour
+
+[[ 发布预览 ]]<decision> @
+area 预览;
+要处理 [[#^watch-neighbour|那份笔记]]，先想清楚删除的依据。设上次成功发布了 `A` 和 `B`，这次只生成 `A`，便有理由回收 `B`。笔记从未出现在发布清单里。进程重启后也没有上一轮清单可用，来历不明的旧页就留在原处。
+
+新稿先在输出目录下的临时目录中排好。生成失败，析构函数只清理这块临时目录。发布时逐个替换同名文件，所以别把手写的页面放在与产物相同的路径上。
+~@ -> << 发布预览 >>= @
+	// 先写到自己的临时目录。输出目录可能是用户已有的目录，不能整棵删。
+	// 清理范围只含本次进程发布过、下一次又不再生成的文件。
+	int publish_watch(const Document& doc, const Book& book) {
+		namespace fs = std::filesystem;
+		static set<string> previous;
+		fs::path out(WATCH_OUT);
+		fs::create_directories(out);
+		string pattern = (out / ".nw-preview-XXXXXX").string();
+		if (!::mkdtemp(pattern.data())) throw Error(WATCH_OUT, 0, "不能创建预览临时目录");
+		struct Stage {
+			fs::path dir;
+			~Stage() { std::error_code ec; fs::remove_all(dir, ec); }
+		} stage{pattern};
+		int count = weave(doc, book, pattern);
+		set<string> next;
+		for (const auto& e : fs::directory_iterator(stage.dir)) {
+			string name = e.path().filename().string();
+			if (!e.is_regular_file() || fs::is_directory(out / name))
+				throw Error(name, 0, "预览文件与已有目录冲突");
+			next.insert(name);
+		}
+		for (const string& name : next) fs::rename(stage.dir / name, out / name);
+		for (const string& name : previous)
+			if (!next.count(name) && fs::is_regular_file(out / name)) fs::remove(out / name);
+		previous.swap(next);
+		return count;
+	}
+~@
+
+> [!check]- 预览目录的回归检查
+> area 预览;
+> status 已接入;
+> 在 `tests/integration.py` 的 `test_watch_reweaves_and_recovers` 中，读者从同一个端口观察旧稿和新稿。最后一次检查直接到磁盘上读回笔记。
+> - [x] 原稿未闭合时仍能打开上一次成功生成的页面
+> - [x] 修好之后可以继续预览
+> - [x] 删篇后旧地址返回 404，笔记内容保留
+^preview-check
+
+[[#^watch-neighbour]] motivates [[发布预览]];
+[[#^preview-check]] verifies << 运行回归测试 >>;
+[[#^preview-check]] -> << 发布预览 >>;
+assert << 分派 >> uses << 发布预览 >> exactly 1;
 
 ## 六、init：唯一不读源的一条
 
@@ -287,7 +579,9 @@ v3 的 `weave` 不再有 `-b`：书的目录是源里的 `book` 结构，跟着 
 			if (o.command == "tangle") return cmd_tangle(o);
 			if (o.command == "weave") return cmd_weave(o);
 			if (o.command == "parse") return cmd_parse(o);
+			if (o.command == "diff") return cmd_diff(o);
 			if (o.command == "serve") return cmd_serve(o);
+			if (o.command == "watch") return cmd_watch(o);
 			throw Error("nw", 0, "不认识的命令：" + o.command);
 		} catch (Error& e) {
 			// file 是 "nw" 的错误都是用法错：它不是从某个源文件里抛出来的。
@@ -315,6 +609,6 @@ v3 的 `weave` 不再有 `-b`：书的目录是源里的 `book` 结构，跟着 
 	}
 ~@
 
-`serve` 与 `init` 不走 `tangle` 那条路，所以它们不把输入当文件看：两者的参数都是目录。这个字段因此不该叫 `files`；但 `Options` 只有一个位置留给"剩下的词"，多加一个字段等于让同一串词有两个去向。这里的选择是字段仍叫 `files`，`serve` 与 `init` 自己知道它指的是目录。
+`serve` 与 `init` 不走 `tangle` 那条路，所以它们不把输入当文件看：两者的参数都是目录；`watch` 的位置参数则是篇或目录混着给。这个字段因此不该叫 `files`；但 `Options` 只有一个位置留给"剩下的词"，多加一个字段等于让同一串词有两个去向。这里的选择是字段仍叫 `files`，各条命令自己知道它指的是什么。
 
-到这里，入口齐了：五条命令、三个退出码、一个 `catch`。后面几章讲另外两个出口的实现：`weave` 怎么把同一份源排成一本能读的书，`serve` 怎么把那些页摆出去。
+到这里，入口齐了：七条命令、三个退出码、一个 `catch`。后面几章讲另外几个出口的实现：`weave` 怎么把同一份源排成一本能读的书，`serve` 怎么把那些页摆出去（以及 `watch` 怎样借它的空闲钩子看源）。

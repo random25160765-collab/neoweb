@@ -4,6 +4,8 @@ Literate programming rebuilt for the age of AI: one `.nw` source, `tangle` for c
 
 The book *is* the tool. Its source lives in `book/`, and the programs in its pages build `nw`. [Chapter 1](book/Chapter%201/1-history.nw) explores why writing and reviewing a program should happen in the same file. The [early discussions](trace/) are preserved alongside it.
 
+**Maintenance is paused after v4.** Neoweb remains available as a standalone literate programming tool. Work on the environment for writing code with agents will continue in QF Code. The [closing essay of Chapter 1](book/Chapter%201/7-v4.nw) explains why.
+
 **中文版：[README-zh.md](README-zh.md)**
 
 ![Neoweb reader and table of contents](assets/reader.png)
@@ -33,7 +35,7 @@ git clone https://github.com/random25160765-collab/neoweb.git
 cd neoweb
 make              # expand tangle/, build tangle/build/nw
 make web          # render the whole book into weave/
-make serve        # preview at http://127.0.0.1:8080
+make serve        # weave, serve http://localhost:8080/, and re-weave on source edits
 ```
 
 `make` on a fresh clone is all you need. The hand-written `Makefile` at the repo root does exactly three things: find the sources, bootstrap `tangle/Makefile` with the Python port on first run, and forward every target. The real rules live in `tangle/Makefile`, which is itself a product of the book.
@@ -60,10 +62,10 @@ make web
 | `make` | tangle the book, then compile `tangle/build/nw` |
 | `make install` | copy the binary into `~/.local/bin` (override with `PREFIX=/usr/local`) |
 | `make check` | source checks only: duplicate definitions, unresolvable references, mount conflicts, unreachable chunks |
-| `make test` | run 51 bootstrap cases and 8 integration tests, including project creation, the tutorial and C examples |
+| `make test` | run bootstrap and integration tests covering project creation, the tutorial, C examples, knowledge references and structural diffs |
 | `make web` | render one HTML page per chapter, ordered by the `book` structure in the source |
 | `make md` | export the same source as Markdown, mirroring the book's directory layout |
-| `make serve` | serve on the loopback address. If the port is in use, try `make serve PORT=8081` |
+| `make serve` | one-command preview: `nw watch` weaves the site, serves `http://localhost:8080/` (with `Cache-Control: no-store`), and re-weaves when `.nw` sources change. Port in use: `make serve PORT=8081`; serve an existing HTML folder without weaving via `nw serve [dir]` |
 | `make crosscheck` | compare independent Python and C++ outputs byte for byte in fresh directories |
 | `make grammar` | generate the TextMate grammar for the editor |
 | `make deps` | install the editor plugin's three Node packages and fetch KaTeX into `tangle/vendor/` |
@@ -76,6 +78,25 @@ Behind a mainland-China mirror, point npm somewhere reachable:
 ```sh
 make deps NPMFLAGS=--registry=https://registry.npmmirror.com
 ```
+
+## Try v4 in this book
+
+Run `make serve` or open `weave/index.html` after `make web`. In the 设计取舍 index, open 剥缩进. Follow the counterexample, the implementation and the link to the regression tests in Appendix A. The reader is read-only and stores viewing preferences locally.
+
+The [book menu](book/menu.nw) declares the vocabulary, fields, relations and views. The [parser chapter](book/Chapter%203/3-parse.nw) uses the following form in the build. Notes and code can share a name.
+
+```text
+[[ Dedentation ]]<decision> @
+area parsing;
+Explain the choice in Markdown.
+~@ -> << Dedentation >>= @
+    // Implementation goes here.
+~@
+```
+
+- `nw diff --text HEAD` compares the working tree with the last commit. Two directories or Git revisions also work. Omit `--text` for JSON.
+- `nw tangle --check` checks direct instance counts with `uses` and the absence of directed paths with `independent`. Supply the book's source files as arguments. A knowledge-only manuscript can use `nw parse --ast` and `nw weave`.
+- `nw weave --results runs.tsv --revision r42 -o site story.nw words.nw` imports existing test records. Each row contains revision, result, environment, target and an optional description, separated by tabs. See the [syntax chapter](book/Chapter%202/1-syntax.nw) for examples.
 
 ## What is in the repo
 

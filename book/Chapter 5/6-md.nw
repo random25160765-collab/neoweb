@@ -2,7 +2,7 @@
 
 同一份源，除了排成网页，还要能搬出去一份文字版：交给别的编辑器，交给 issue，交给一个不想开浏览器的评审。v2 有这条路，v3 重写时丢了，这一篇接回来。
 
-它不把 HTML 反着转回去。HTML 那一侧为了排版做过很多加工：着色、锚点、卡片、两棵树，这些在 markdown 里都是噪音。这一篇走的是另一条路径：散文照原文抄，块展开成围栏，接线也展开成围栏，除此之外什么都不加。
+它不把 HTML 反着转回去。HTML 那一侧为了排版做过很多加工：着色、锚点、卡片、两棵树，这些在 markdown 里都是噪音。这一篇走的是另一条路径：散文照原文抄，块展开成围栏，接线也展开成围栏，知识块用引用段保留标题、字段和正文，块后列出关联对象与出处。
 
 所以 markdown 版没有公式渲染，没有 dot 图，也没有语义着色。理由与省事无关：它本来就是源稿形态，拿到这份 markdown 的人要读的是作者写了什么，而不是浏览器把它画成了什么。
 
@@ -73,8 +73,7 @@
 	string md_page(const Document& doc, const Book& book, const string& src) {
 		string rel = md_path(src);
 		string dir = dir_of(rel);
-		Ctx ctx;
-		ctx.homes = chunk_homes(doc);
+		Ctx ctx = make_ctx(doc, book, src);
 		std::ostringstream out;
 		for (const Piece& p : read_source(doc, src)) {
 			if (p.kind == Piece::Chunk) {
@@ -93,6 +92,45 @@
 				out << "`````text\n";
 				for (const string& l : p.lines) out << l << "\n";
 				out << "`````\n\n";
+			} else if (p.kind == Piece::Note) {
+				// 知识块在 markdown 里同样只呈现一次正文：引用块包住正文，下面列出实现关联与反查位置。
+				const Note& n = doc.notes[p.idx];
+				string label = n.type;
+				auto v = doc.vocab.find(n.type);
+				if (v != doc.vocab.end()) label = v->second.label;
+				out << "<a id=\"n-" << p.idx << "\"></a>\n\n";
+				out << "> **" << label << " · " << n.title << "**\n>\n";
+				for (const auto& kv : n.fields)
+					out << "> **" << doc.field_types.at(kv.first).label << "** " << html_escape(kv.second) << "  \n";
+				if (!n.fields.empty()) out << ">\n";
+				for (const string& l : note_body(doc, p.idx))
+					out << (l.empty() ? string(">") : "> " + l) << "\n";
+				out << "\n";
+				for (const Relation& r : doc.relations) {
+					size_t s = relation_end(doc, r.src, r.src_ns, r.src_note, r.file);
+					size_t d = relation_end(doc, r.dst, r.dst_ns, r.dst_note, r.file);
+					bool from = r.src_note && s == p.idx;
+					if ((!from && (!r.dst_note || d != p.idx)) || s == SIZE_MAX || d == SIZE_MAX) continue;
+					bool note = from ? r.dst_note : r.src_note;
+					size_t to = from ? d : s;
+					string name = note ? doc.notes[to].title : doc.chunks[to].name;
+					string path = note ? doc.notes[to].src_file : doc.chunks[to].src_file;
+					string rel = doc.relation_types.count(r.rel) ? doc.relation_types.at(r.rel).label : "关联";
+					out << "- " << rel << (from ? " → " : " ← ") << (note ? "`[[ " : "`<< ")
+					    << name << (note ? " ]]`" : " >>`") << "（见 <" << md_rel(dir, md_path(path)) << ">）\n";
+				}
+				auto nc = ctx.note_cites.find(p.idx);
+				if (nc != ctx.note_cites.end()) {
+					out << "- 正文引用（回到引用位置所在篇）：";
+					for (size_t j = 0; j < nc->second.size(); ++j) {
+						const Cite& c = doc.cites[nc->second[j]];
+						if (j) out << "、";
+						out << "[" << page_title(c.file) << " 第 " << c.line << " 行](<" <<
+						       md_rel(dir, md_path(c.file)) << ">)";
+					}
+					out << "\n";
+				}
+				out << "\n";
 			} else {
 				for (const string& l : p.lines) out << l << "\n";
 				out << "\n";

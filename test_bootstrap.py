@@ -1055,6 +1055,255 @@ file<c> a @
 """,
      "循环实例化")
 
+
+# ================================================================ 知识与关系（12 月 24 日新增）
+
+import json as _json
+
+
+def _ast(src, extra=None, book=BOOK):
+    d = tempfile.mkdtemp()
+    try:
+        files = _files(src, extra, book)
+        _write(d, files)
+        r = subprocess.run([sys.executable, BOOT, "parse", "--ast"] + sorted(files),
+                           cwd=d, capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            raise AssertionError(f"parse --ast 失败：{r.stdout}\n{r.stderr}")
+        return _json.loads(r.stdout)
+    finally:
+        shutil.rmtree(d)
+
+
+def ast_test(name, fn):
+    global passed
+    try:
+        fn()
+        passed += 1
+    except Exception as e:
+        fails.append(f"{name}\n  {e}")
+
+
+def _need(cond, msg):
+    if not cond:
+        raise AssertionError(msg)
+
+
+# 1. 同名 note 与 chunk 分表共存，锚点身份分开
+def _t_same_name():
+    src = "见 [[问候]]，代码看 << 问候 >>。\n\n[[ 问候 ]] @\n解释。\n~@\n\n<< 问候 >>= @\nint a = 1;\n~@\n\n[[ 问候 ]] -> << 问候 >>;\n"
+    a = _ast(src)
+    _need(len(a["notes"]) == 1 and a["notes"][0]["name"] == "问候", "note 表没收到 问候")
+    _need("问候" in a["chunks"], "chunk 表没收到 问候")
+    ncites = [c for c in a["cites"] if c["target_kind"] == "note"]
+    ccites = [c for c in a["cites"] if c["target_kind"] == "chunk"]
+    _need(len(ncites) == 1 and ncites[0]["resolved"] == 0, f"note 引用没解析到 note：{ncites}")
+    _need(len(ccites) == 1 and ccites[0]["target_kind"] == "chunk", f"chunk 引用没分表：{ccites}")
+    _need(len(a["relations"]) == 1 and a["relations"][0]["src_kind"] == "note"
+          and a["relations"][0]["dst_kind"] == "chunk", "-> 关系端点类型不对")
+
+
+ast_test("同名 note 与 chunk 分表共存", _t_same_name)
+
+# 2. 连写糖与分开写等价（tangle 产物逐字节相同，关系相同）
+_SUGAR_SRC = "[[ 问候 ]] @\n说明。\n~@ -> << 问候 >>= @\nint x = 1;\n~@\n"
+_SEP_SRC = "[[ 问候 ]] @\n说明。\n~@\n\n<< 问候 >>= @\nint x = 1;\n~@\n\n[[ 问候 ]] -> << 问候 >>;\n"
+_SRC_W = "\nfile<c> a += @\n<< 问候 >>\n~@\n"
+
+
+def _t_sugar_eq():
+    d1, d2 = tempfile.mkdtemp(), tempfile.mkdtemp()
+    book = "book test @\nessay t.nw;\n~@\n"
+    tail = _SRC_W + "\ndir top @\nfile<c> a;\n~@\n"
+    try:
+        for d, s in ((d1, _SUGAR_SRC), (d2, _SEP_SRC)):
+            _write(d, {"book.nw": book, "t.nw": s + tail})
+            r = subprocess.run([sys.executable, BOOT, "tangle", "-o", "out", "book.nw", "t.nw"],
+                               cwd=d, capture_output=True, text=True)
+            _need(r.returncode == 0, f"tangle 失败：{r.stdout}{r.stderr}")
+        c1 = open(os.path.join(d1, "out", "a.c")).read()
+        c2 = open(os.path.join(d2, "out", "a.c")).read()
+        _need(c1 == c2 and "int x = 1;" in c1, f"连写糖产物不等价：{c1!r} vs {c2!r}")
+        r1 = _ast(_SUGAR_SRC + tail)["relations"]
+        _need(len(r1) == 1 and r1[0]["rel"] == "->", f"连写糖关系不对：{r1}")
+    finally:
+        shutil.rmtree(d1)
+        shutil.rmtree(d2)
+
+
+ast_test("连写糖 ~@ -> << >>= @ 与分开写等价", _t_sugar_eq)
+
+# 3. Callout、^id、同标题、跨篇块引用与歧义
+def _t_callout():
+    src = ("> [!theorem]+ 定理甲\n> 定理正文。\n^t1\n\n本篇 [[#^t1]]。\n\n"
+           "> [!theorem] 同名标题\n> 甲\n\n> [!theorem] 同名标题\n> 乙\n")
+    extra = {"u.nw": "# U\n\n跨篇 [[t#^t1|显示]] 与 [[t#^t1]]。\n"}
+    book = "book test @\nessay t.nw;\nessay u.nw;\n~@\n"
+    a = _ast(src, extra, book)
+    ids = [(n["id"], n["fold"], n["title"], n["type"], n["syntax"]) for n in a["notes"]]
+    _need(("t1", "+", "定理甲", "theorem", "callout") in ids, f"Callout 字段丢失：{ids}")
+    bc = [c for c in a["cites"] if c["kind"] == "block"]
+    _need(len(bc) == 3 and all(c["resolved"] == 0 for c in bc), f"块引用解析不对：{bc}")
+    _need(any(c.get("alias") == "显示" for c in bc), f"块引用别名没保留：{bc}")
+    titles = [n for n in a["notes"] if n["title"] == "同名标题"]
+    _need(len(titles) == 2, "同名 Callout 被合并了")
+    # 同标题歧义：按标题查不猜某一条
+    c_amb = [c for c in a["cites"] if c["target"] == "同名标题"]
+    _need(not c_amb or all(c["resolved"] == -1 for c in c_amb), "歧义标题不该悄悄命中")
+
+
+ast_test("Callout 字段、^id 与跨篇块引用、歧义处理", _t_callout)
+
+# 4. 一行两次引用分别定位，标题与段落有起止行，结构行不混进散文
+def _t_positions():
+    src = "# 标题甲\n\n本行 [[甲]] 再 [[甲]]。\n\n[[ 甲 ]] @\n正文。\n~@\n\nrelation r 关系;\n"
+    extra = {"u.nw": "第二篇普通段落。\n<< 实 >>= @\nint v;\n~@\n[[ 乙 ]] @\n乙体。\n~@\n[[ 乙 ]] -> << 实 >>;\n"}
+    a = _ast(src, extra, "book test @\nessay t.nw;\nessay u.nw;\n~@\n")
+    cs = [c for c in a["cites"] if c["file"] == "t.nw"]
+    _need(len(cs) == 2 and cs[0]["line"] == 3 and cs[1]["line"] == 3 and cs[0]["col"] != cs[1]["col"],
+          f"一行两次引用坐标不对：{cs}")
+    _need(all("end" in c and "col_end" in c for c in cs), "引用缺结束位置字段")
+    _need(any(h["text"] == "标题甲" and h["line"] == 1 for h in a["headings"]), f"标题坐标缺失：{a['headings']}")
+    ptexts = [p["text"] for p in a["prose"]]
+    _need(any("第二篇普通段落" in t for t in ptexts), f"第二篇段落没进 prose：{ptexts}")
+    _need(not any("relation r 关系" in t for t in ptexts), f"关系声明混进了散文：{ptexts}")
+    _need(all(p["file"] in ("t.nw", "u.nw") for p in a["prose"]), "prose 文件归属错误")
+
+
+ast_test("引用/标题/段落坐标与跨文件散文归属", _t_positions)
+
+# 5. 语法陷阱：[[nodiscard]]、字符串、位移、行内代码与围栏不产引用
+def _t_syntax_traps():
+    src = """散文 `[[行内代码]]` 和 %% [[注释]] %% 不算，[[真引用]] 算。
+代码 `a << b` 也不算。
+
+```c
+[[nodiscard]] int f() { const char* s = "[[字符串]]"; return 1 << 2; }
+```
+
+[[ 真引用 ]] @
+块正文 [[内引]]。
+~@
+
+<< 实 >>= @
+[[nodiscard]] int g() { return 1 << 2; }
+~@
+"""
+    a = _ast(src)
+    toks = sorted(c["token"] for c in a["cites"])
+    _need(toks == sorted(["[[真引用]]", "[[内引]]"]), f"不该扫到的引用被扫进来了：{toks}")
+
+
+ast_test("nodiscard/字符串/位移/围栏/行内代码/注释不误报引用", _t_syntax_traps)
+
+# 6. 散文里的程序引用不增加实例、不改可达性（tangle/check 需要 top，放在 t.nw 内）
+TOP = "\ndir top @\n~@\n"
+ok("散文 << 纯片段 >> 不改变不可达判定", "<< 纯片段 >>= @\nint pure(void) { return 0; }\n~@\n\n见 << 纯片段 >>。\n" + TOP,
+   "")
+warn("散文引用程序块仍按未实例化警告", "<< 纯片段 >>= @\nint pure(void) { return 0; }\n~@\n\n见 << 纯片段 >>。\n" + TOP,
+     "不可达")
+
+# 7. 重名与错误端点、未声明关系
+bad("note 同文件重名", "[[ 甲 ]] @\n一。\n~@\n[[ 甲 ]] @\n二。\n~@\n" + TOP, "重名")
+
+def _bad_cross_note():
+    global passed
+    rc, out = run(["check"], "[[ 甲 ]] @\n一。\n~@\n" + TOP,
+                  extra={"b.nw": "[[ 甲 ]] @\n二。\n~@\n"},
+                  book="book test @\nessay t.nw;\nessay b.nw;\n~@\n")
+    _need(rc != 0 and "先见" in out and "b.nw:1:" in out, f"跨篇 note 重名诊断不全：{out}")
+    passed += 1
+
+
+ast_test("note 跨篇重名报错含两处位置", _bad_cross_note)
+bad("关系未声明", "[[ 甲 ]] @\n一。\n~@\n[[ 乙 ]] @\n二。\n~@\n[[ 甲 ]] supersedes [[乙]];\n" + TOP, "未声明的关系")
+bad("关系左端点找不到（note 不能拿 chunk 顶替）",
+    "[[ 甲 ]] @\n一。\n~@\n<< 实 >>= @\nint x;\n~@\n[[ 不存在 ]] -> << 实 >>;\n" + TOP, "关系左端点找不到")
+bad("关系右端点找不到", "[[ 甲 ]] @\n一。\n~@\n[[ 甲 ]] -> << 不存在 >>;\n" + TOP, "关系右端点找不到")
+bad("未闭合的 note 报起始行号", "\n[[ 没闭合 ]] @\n正文。\n", "t.nw:2:")
+
+# 8. 外部 Wiki 链接 vs 块引用警告
+ok("外部普通 [[页面]] 不报错不警告", "见 [[外部某个页面]]。\n" + TOP)
+warn("[[#^缺]] 找不到给警告", "见 [[#^nope]]。\n" + TOP, "找不到知识块的块引用目标")
+
+# 9. 未收录篇不提供目标
+def _t_unlisted():
+    src = "见 [[别的]]。\n"
+    extra = {"other.nw": "[[ 别的 ]] @\n未收录。\n~@\n"}
+    a = _ast(src, extra, "book test @\nessay t.nw;\n~@\n")
+    _need(len(a["notes"]) == 0 and a["cites"][0]["resolved"] == -1,
+          f"未收录篇偷偷提供了知识目标：{a['notes']} {a['cites']}")
+
+
+ast_test("未收录篇即使传在命令行也不提供目标", _t_unlisted)
+
+# 10. supersedes 语义题：关系不增生正文引用，删掉关系提及仍在
+def _t_supersedes():
+    src = "正文提及 [[最短缩进规则]]。\n\n[[ 公共前缀规则 ]] @\n新规则。\n~@\n[[ 最短缩进规则 ]] @\n旧规则。\n~@\n"
+    with_rel = src + "\nrelation supersedes 取代;\n[[公共前缀规则]] supersedes [[最短缩进规则]];\n"
+    a1 = _ast(with_rel)
+    _need(len(a1["relations"]) == 1 and a1["relations"][0]["rel"] == "supersedes", "supersedes 关系没记上")
+    _need(len(a1["cites"]) == 1 and a1["cites"][0]["target"] == "最短缩进规则",
+          f"关系端点被多算了正文引用：{a1['cites']}")
+    a2 = _ast(src)
+    _need(len(a2["relations"]) == 0 and len(a2["cites"]) == 1, "删掉关系后正文提及应仍在、关系消失")
+
+
+ast_test("supersedes 与正文提及分离且端点不重复计引用", _t_supersedes)
+
+# 11. 结构断言 uses：直接实例数、C 函数调用不算、行号
+ok("uses 恰好三次通过",
+   "<< a >>= @\n<< b >>\n<< b >>\n<< b >>\n~@\n<< b >>= @\nint b1;\n~@\nassert <<a>> uses <<b>> exactly 3;\n" + TOP)
+bad("uses 无 exactly 时 0 次失败", "<< a >>= @\nmerge(1, 2);\n~@\n<< merge >>= @\nint m;\n~@\nassert <<a>> uses <<merge>>;\n" + TOP,
+    "t.nw:7: 结构断言失败")
+bad("uses exactly 计数不符", "<< a >>= @\n<< b >>\n~@\n<< b >>= @\nint b1;\n~@\nassert <<a>> uses <<b>> exactly 2;\n" + TOP,
+    "直接实例化次数 1，要求 2")
+bad("assert 端点未定义", "assert <<没定义>> uses <<也没有>>;\n" + TOP, "断言里的 chunk 未定义")
+
+# 12. verifies 与 file += 接入测试产物；关系不写进产物也不等于已验证
+def _t_verifies_file_append():
+    src = ("relation verifies 验证;\n[[ 规则 ]] @\n规则说明。\n~@\n[[ 规则 ]] verifies << 测体 >>;\n"
+           "<< 主 >>= @\nint main(void) { return 0; }\n~@\n"
+           "<< 测体 >>= @\nint test_body(void) { return 0; }\n~@\n"
+           "file<c> smoke @\n<< 测体 >>\n~@\nfile<c> smoke += << 主 >>;\n"
+           "dir top @\nfile<c> smoke;\n~@\n")
+    got = tangle_content(src, "smoke.c")
+    _need(got is not None and "test_body" in got and "int main" in got, f"file += 测试综合不对：{got}")
+    _need("verifies" not in got and "验证" not in got, "作者关系不该写进 C 产物")
+
+
+ast_test("verifies 关系与 file += 测试综合分离", _t_verifies_file_append)
+
+# 13. 词汇与视图声明及错误
+def _t_vocab_view():
+    src = "vocabulary 数学词汇 @\ntheorem 定理;\nlemma 引理;\n~@\nview 精简 @\ntheorem fold;\n~@\n"
+    a = _ast(src)
+    _need(a["vocabulary"]["theorem"]["label"] == "定理", f"词汇标签不对：{a['vocabulary']}")
+    _need(a["views"] and a["views"][0]["name"] == "精简" and a["views"][0]["rules"][0]["mode"] == "fold",
+          f"视图规则不对：{a['views']}")
+
+
+ast_test("vocabulary 与 view 进入 AST", _t_vocab_view)
+bad("view 只认 show/fold", "view 坏 @\ntheorem hide;\n~@\n" + TOP, "视图项应为")
+bad("知识类型重复声明指出先见", "vocabulary 甲 @\ntheorem 定理;\n~@\nvocabulary 乙 @\ntheorem 重复;\n~@\n" + TOP,
+    "先见于")
+
+
+def _t_unnamed_note():
+    src = ("vocabulary 词 @\ndecision 决策;\n~@\n[[ ]]<decision> @\n无名一。\n~@\n"
+           "[[ ]]<decision> @\n无名二。\n~@\n[[ ]] @\n无类型无名。\n~@\n正文 [[decision]]。\n")
+    a = _ast(src)
+    _need(len(a["notes"]) == 3, f"无名 note 没收齐：{a['notes']}")
+    _need(all(n["name"] == "" for n in a["notes"]), f"无名 note 不该有全名：{a['notes']}")
+    _need(a["notes"][0]["title"] == "decision" and a["notes"][2]["title"] == "note",
+          f"无名 note 默认标题不对：{a['notes']}")
+    # decision 有两条同标题（两个无名 decision 块），按标题引用属歧义，不猜其中一条
+    c = [x for x in a["cites"] if x["target"] == "decision"][0]
+    _need(c["resolved"] == -1, f"同标题歧义不该悄悄命中：{c}")
+
+
+ast_test("无名类型 note 默认标题与多实例不撞名", _t_unnamed_note)
+
 # ================================================================ 汇总
 
 if fails:
