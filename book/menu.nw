@@ -23,6 +23,7 @@ book neoweb @
 	part appB;
 	part appC;
 	part appD;
+	part appE;
 ~@
 
 ## 部
@@ -50,6 +51,7 @@ part ch1 @
 part ch2 @
 	name 第 2 章 语法;
 	essay book/Chapter 2/1-syntax.nw;
+	essay book/Chapter 2/2-tutorial.nw;
 ~@
 
 part ch3 @
@@ -74,6 +76,8 @@ part ch5 @
 	essay book/Chapter 5/4-site.nw;
 	essay book/Chapter 5/5-enhance.nw;
 	essay book/Chapter 5/6-md.nw;
+	essay book/Chapter 5/reader.nw;
+	essay book/Chapter 5/appearance.nw;
 ~@
 
 part ch6 @
@@ -108,6 +112,13 @@ part appC @
 part appD @
 	name 附录 D 参考;
 	essay book/Appendix D/references.nw;
+~@
+
+part appE @
+	name 附录 E 三个可运行的对照实验;
+	essay book/Appendix E/ioctl-demo.nw;
+	essay book/Appendix E/gemm-demo.nw;
+	essay book/Appendix E/attention-demo.nw;
 ~@
 
 ## 为什么先有骨架

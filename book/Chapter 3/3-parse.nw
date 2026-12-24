@@ -287,6 +287,11 @@ file<cpp> parse @
 		stack.push_back({'f', key, static_cast<int>(no)});
 	}
 
+	<< 打开书与部 >>
+	<< 追加单行 >>
+~@
+
+<< 打开书与部 >>= @
 	// 一本书只能有一个名字：第二次写别的名字不是追加，是另一本书。
 	void Parser::open_book(size_t no, const string& head, bool append) {
 		string rest;
@@ -324,7 +329,9 @@ file<cpp> parse @
 		}
 		stack.push_back({'p', rest, static_cast<int>(no)});
 	}
+~@
 
+<< 追加单行 >>= @
 	// dir X += dir Y; / dir X += file<c> Y;
 	void Parser::append_dir(size_t no, const string& parent, const string& stmt) {
 		if (stmt.empty()) throw Error(file, no, "+= 后面没有挂载");
@@ -336,6 +343,7 @@ file<cpp> parse @
 			d.src_file = file;
 			d.line = static_cast<int>(no);
 		}
+		d.spans.push_back({file, static_cast<int>(no), static_cast<int>(no)});
 		string rest;
 		if (after_kw(stmt, "dir", rest) && !rest.empty()) {
 			d.mounts.push_back({true, rest, "", static_cast<int>(no), file});
@@ -364,6 +372,7 @@ file<cpp> parse @
 			f.src_file = file;
 			f.line = static_cast<int>(no);
 		}
+		f.spans.push_back({file, static_cast<int>(no), static_cast<int>(no)});
 		vector<string> names;
 		if (!inst_line(trim(stmt), names) || names.empty())
 			throw Error(file, no, "file 的 += 要接 chunk 实例：" + stmt);
@@ -380,6 +389,7 @@ file<cpp> parse @
 	// book X += ... 只能追加到那本已经存在的书。
 	void Parser::append_book(size_t no, const string& name, const string& stmt) {
 		if (doc.book.name != name) throw Error(file, no, "+= 到不存在的 book：" + name);
+		doc.book.spans.push_back({file, static_cast<int>(no), static_cast<int>(no)});
 		append_kid(doc.book.kids, stmt, no);
 	}
 
@@ -393,6 +403,7 @@ file<cpp> parse @
 			p.src_file = file;
 			p.line = static_cast<int>(no);
 		}
+		p.spans.push_back({file, static_cast<int>(no), static_cast<int>(no)});
 		append_kid(p.kids, stmt, no);
 	}
 
@@ -427,7 +438,11 @@ file<cpp> parse @
 
 		if (t == "~@") { close_block(no); return; }
 		int closes = 0;
-		if (only_ns_close(t, closes)) { pop_ns(closes, no); return; }
+		if (only_ns_close(t, closes)) {
+			doc.scope_marks.push_back({file, int(no), int(no)});
+			pop_ns(closes, no);
+			return;
+		}
 
 		// !! a::b:: 开命名空间
 		if (has_prefix(t, "!!")) {
@@ -436,6 +451,7 @@ file<cpp> parse @
 			string rest;
 			if (!read_ns_prefix(body, segs, rest) || !rest.empty())
 				throw Error(file, no, "命名空间写法不对：!! a::");
+			doc.scope_marks.push_back({file, int(no), int(no)});
 			push_ns(body, 0);   // "a::b::"：末尾那两个冒号由 push_ns 自己丢掉
 			return;
 		}
@@ -809,18 +825,18 @@ chunk 体不剥注释（块内是代码），只有围栏例外。
 		if (f.kind == 'f') {
 			FileNode& x = doc.files[f.name];
 			x.end_line = static_cast<int>(no);
-			x.spans.push_back({f.line, static_cast<int>(no)});
+			x.spans.push_back({file, f.line, static_cast<int>(no)});
 			return;
 		}
 		if (f.kind == 'd') {
 			DirNode& x = doc.dirs[f.name];
 			x.end_line = static_cast<int>(no);
-			x.spans.push_back({f.line, static_cast<int>(no)});
+			x.spans.push_back({file, f.line, static_cast<int>(no)});
 			return;
 		}
 		// 清单体不落盘，但 weave 要按原文摆回散文之间，所以也要记一段 span。
-		if (f.kind == 'b') doc.book.spans.push_back({f.line, static_cast<int>(no)});
-		if (f.kind == 'p') doc.parts[f.name].spans.push_back({f.line, static_cast<int>(no)});
+		if (f.kind == 'b') doc.book.spans.push_back({file, f.line, static_cast<int>(no)});
+		if (f.kind == 'p') doc.parts[f.name].spans.push_back({file, f.line, static_cast<int>(no)});
 	}
 ~@
 
@@ -883,71 +899,11 @@ chunk 体不剥注释（块内是代码），只有围栏例外。
 并的规则只有一条：同一个名字在两篇里都出现就是错。v2 允许占位接真定义，v3 没有占位，所以重名必须报。
 
 << 合并多篇 >>= @
-	// 先序展开：容器体是一个有序列表，part 展开时先展开它的子项。
-	// 页序、装配序、分片顺序都是这一次展开的结果——三处共用一个 order。
-	void expand_kids(const vector<Kid>& kids, const map<string, PartDef>& parts, vector<string>& order,
-	                 set<string>& open) {
-		for (const Kid& k : kids) {
-			if (!k.is_part) {
-				order.push_back(k.key);
-				continue;
-			}
-			auto it = parts.find(k.key);
-			if (it == parts.end())
-				throw Error(k.src_file, k.line, "引用了没有定义的 part：" + k.key);
-			if (!open.insert(k.key).second) throw Error(k.src_file, k.line, "part 成环：" + k.key);
-			expand_kids(it->second.kids, parts, order, open);
-			open.erase(k.key);
-		}
-	}
-
-	// 一篇并进来：表里的名字不许撞，树里的分片按篇序接在后面。
-	void merge_one(Document& out, Document& d) {
-		for (auto& c : d.chunks) {
-			if (out.index.count(c.name))
-				throw Error(c.src_file, c.line, "chunk 在两篇里都实现了：" + c.name);
-			out.index[c.name] = out.chunks.size();
-			out.chunks.push_back(c);
-		}
-		for (auto& kv : d.dirs) {
-			DirNode& slot = out.dirs[kv.first];
-			DirNode& in = kv.second;
-			if (slot.declared && in.declared)
-				throw Error(d.main_file, in.line, "dir 在两篇里都定义了：" + kv.first);
-			slot.declared = slot.declared || in.declared;
-			if (!slot.touched) {
-				slot.name = in.name;
-				slot.src_file = in.src_file;
-				slot.line = in.line;
-			}
-			slot.touched = true;
-			slot.mounts.insert(slot.mounts.end(), in.mounts.begin(), in.mounts.end());
-			slot.spans.insert(slot.spans.end(), in.spans.begin(), in.spans.end());
-			slot.end_line = in.end_line;
-		}
-		for (auto& kv : d.files) {
-			FileNode& slot = out.files[kv.first];
-			FileNode& in = kv.second;
-			if (slot.declared && in.declared)
-				throw Error(d.main_file, in.line, "file 在两篇里都定义了：" + kv.first);
-			slot.declared = slot.declared || in.declared;
-			if (!slot.touched) {
-				slot.name = in.name;
-				slot.type = in.type;
-				slot.src_file = in.src_file;
-				slot.line = in.line;
-			}
-			slot.touched = true;
-			slot.body.insert(slot.body.end(), in.body.begin(), in.body.end());
-			slot.spans.insert(slot.spans.end(), in.spans.begin(), in.spans.end());
-			slot.end_line = in.end_line;
-		}
-		out.namespaces.insert(d.namespaces.begin(), d.namespaces.end());
-	}
-
+	<< 展开篇序 >>
+	<< 合并产物定义 >>
 	Document merge(vector<Document> docs) {
 		Document out;
-		// 一、清单先合：书只能一本，部按名字合并，kids 按篇序接在后面。
+		// 一、清单先合：书只能一本，部按名字合并，kids 按输入次序接在后面。
 		for (auto& d : docs) {
 			if (out.main_file.empty()) out.main_file = d.main_file;
 			if (!d.book.name.empty()) {
@@ -1005,37 +961,100 @@ chunk 体不剥注释（块内是代码），只有围栏例外。
 		auto top = out.dirs.find("top");
 		if (top != out.dirs.end() && !top->second.declared)
 			throw Error(top->second.src_file, top->second.line, "top 必须先 dir top @");
+		<< 从根能走到的目录 >>
 		return out;
+	}
+~@
+
+<< 展开篇序 >>= @
+	// 先序展开：容器体是一个有序列表，part 展开时先展开它的子项。
+	// 页序、装配序、分片顺序都是这一次展开的结果——三处共用一个 order。
+	void expand_kids(const vector<Kid>& kids, const map<string, PartDef>& parts, vector<string>& order,
+	                 set<string>& open) {
+		for (const Kid& k : kids) {
+			if (!k.is_part) {
+				order.push_back(k.key);
+				continue;
+			}
+			auto it = parts.find(k.key);
+			if (it == parts.end())
+				throw Error(k.src_file, k.line, "引用了没有定义的 part：" + k.key);
+			if (!open.insert(k.key).second) throw Error(k.src_file, k.line, "part 成环：" + k.key);
+			expand_kids(it->second.kids, parts, order, open);
+			open.erase(k.key);
+		}
+	}
+
+	// 一篇并进来：表里的名字不许撞，树里的分片按篇序接在后面。
+~@
+
+<< 合并产物定义 >>= @
+	void merge_one(Document& out, Document& d) {
+		for (auto& c : d.chunks) {
+			if (out.index.count(c.name))
+				throw Error(c.src_file, c.line, "chunk 在两篇里都实现了：" + c.name);
+			out.index[c.name] = out.chunks.size();
+			out.chunks.push_back(c);
+		}
+		for (auto& kv : d.dirs) {
+			DirNode& slot = out.dirs[kv.first];
+			DirNode& in = kv.second;
+			if (slot.declared && in.declared)
+				throw Error(d.main_file, in.line, "dir 在两篇里都定义了：" + kv.first);
+			slot.declared = slot.declared || in.declared;
+			if (!slot.touched) {
+				slot.name = in.name;
+				slot.src_file = in.src_file;
+				slot.line = in.line;
+			}
+			slot.touched = true;
+			slot.mounts.insert(slot.mounts.end(), in.mounts.begin(), in.mounts.end());
+			slot.spans.insert(slot.spans.end(), in.spans.begin(), in.spans.end());
+			slot.end_line = in.end_line;
+		}
+		for (auto& kv : d.files) {
+			FileNode& slot = out.files[kv.first];
+			FileNode& in = kv.second;
+			if (slot.declared && in.declared)
+				throw Error(d.main_file, in.line, "file 在两篇里都定义了：" + kv.first);
+			slot.declared = slot.declared || in.declared;
+			if (!slot.touched) {
+				slot.name = in.name;
+				slot.type = in.type;
+				slot.src_file = in.src_file;
+				slot.line = in.line;
+			}
+			slot.touched = true;
+			slot.body.insert(slot.body.end(), in.body.begin(), in.body.end());
+			slot.spans.insert(slot.spans.end(), in.spans.begin(), in.spans.end());
+			slot.end_line = in.end_line;
+		}
+		out.scope_marks.insert(out.scope_marks.end(), d.scope_marks.begin(), d.scope_marks.end());
+		out.namespaces.insert(d.namespaces.begin(), d.namespaces.end());
+	}
+~@
+
+<< 从根能走到的目录 >>= @
+	set<string> visited{"top"};
+	vector<string> pending{"top"};
+	while (!pending.empty()) {
+		auto d = out.dirs.find(pending.back());
+		pending.pop_back();
+		if (d == out.dirs.end()) continue;
+		for (const auto& m : d->second.mounts) {
+			if (!m.is_dir) continue;
+			if (m.name == "top") throw Error(m.file, m.line, "top 不能挂到目录下");
+			if (!visited.insert(m.name).second)
+				throw Error(m.file, m.line, "dir " + m.name + " 重复挂载或循环挂载");
+			pending.push_back(m.name);
+		}
 	}
 ~@
 
 并的顺序是 `order` 的顺序，不是命令行给的顺序。这把篇写在哪和篇排在哪分开了：前者是文件系统，后者是书。
 
 << ast >>= @
-	// JSON 里只有三种字符要照顾：引号、反斜杠、控制字符。
-	string json_str(const string& s) {
-		string out = "\"";
-		for (char c : s) {
-			unsigned char u = static_cast<unsigned char>(c);
-			if (c == '"' || c == '\\') {
-				out.push_back('\\');
-				out.push_back(c);
-			} else if (c == '\n') {
-				out += "\\n";
-			} else if (c == '\t') {
-				out += "\\t";
-			} else if (u < 0x20) {
-				const char* hex = "0123456789abcdef";
-				out += "\\u00";
-				out.push_back(hex[(u >> 4) & 0xF]);
-				out.push_back(hex[u & 0xF]);
-			} else {
-				out.push_back(c);
-			}
-		}
-		out.push_back('"');
-		return out;
-	}
+	<< 引号里的字节 >>
 
 	// 装配清单：给 IDE 与脚本看的同一份 AST。键都是确定的，不按 map 的迭代顺序赌运气——
 	// dirs/files/chunks 来自 map 或 vector，顺序稳定；instances 按 file 分组，组内按接线顺序。
@@ -1064,7 +1083,7 @@ chunk 体不剥注释（块内是代码），只有围栏例外。
 		o << "  \"chunks\": {";
 		first = true;
 		for (const Chunk& c : doc.chunks) {
-			o << (first ? "" : ", ") << json_str(c.name) << ": {\"line\": " << c.line << ", \"insts\": [";
+			o << (first ? "" : ", ") << json_str(c.name) << ": {\"line\": " << c.line << ", \"file\": " << json_str(c.src_file) << ", \"end\": " << c.end_line << ", \"insts\": [";
 			bool inner = true;
 			for (const Line& ln : c.lines)
 				if (ln.kind == Line::Inst) {
@@ -1102,6 +1121,42 @@ chunk 体不剥注释（块内是代码），只有围栏例外。
 		}
 		o << "},\n";
 
+		<< 实例的编号 >>
+		o << "]\n}\n";
+		return o.str();
+	}
+
+	}  // namespace nw
+~@
+
+<< 引号里的字节 >>= @
+	// JSON 里只有三种字符要照顾：引号、反斜杠、控制字符。
+	string json_str(const string& s) {
+		string out = "\"";
+		for (char c : s) {
+			unsigned char u = static_cast<unsigned char>(c);
+			if (c == '"' || c == '\\') {
+				out.push_back('\\');
+				out.push_back(c);
+			} else if (c == '\n') {
+				out += "\\n";
+			} else if (c == '\t') {
+				out += "\\t";
+			} else if (u < 0x20) {
+				const char* hex = "0123456789abcdef";
+				out += "\\u00";
+				out.push_back(hex[(u >> 4) & 0xF]);
+				out.push_back(hex[u & 0xF]);
+			} else {
+				out.push_back(c);
+			}
+		}
+		out.push_back('"');
+		return out;
+	}
+~@
+
+<< 实例的编号 >>= @
 		// 实例 id：file#line.k。行号与"这一行的第几个"都是确定的，所以可以 diff、可以回指。
 		o << "  \"instances\": [";
 		first = true;
@@ -1118,9 +1173,4 @@ chunk 体不剥注释（块内是代码），只有围栏例外。
 				first = false;
 			}
 		}
-		o << "]\n}\n";
-		return o.str();
-	}
-
-	}  // namespace nw
 ~@

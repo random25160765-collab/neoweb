@@ -77,7 +77,7 @@ v2 靠字符串前缀（`\x01`、`\x02`）在文本里打标记，展开时再�
 		int no = 0;           // 来自源文件第几行（--debug 的 #line 用）
 	};
 
-	// 一个 chunk 只有名字和内容。位置不在这里。
+	// 保留定义的原始范围，展开后的行号由产物另记。
 	struct Chunk {
 		string name;          // 全名：命名空间段用 :: 连接
 		vector<Line> lines;
@@ -95,6 +95,30 @@ v2 靠字符串前缀（`\x01`、`\x02`）在文本里打标记，展开时再�
 树只有两种节点和一个挂载记录。
 
 << 树 >>= @
+	<< 挂载的坐标 >>
+	<< 目录中的位置 >>
+	// 整份文档：一张表 + 两棵树。
+	// 表：全名 → 下标；物理树：dir 的挂载、file 的接线；清单树：book/part/essay。
+	struct Document {
+		vector<Chunk> chunks;
+		map<string, size_t> index;
+		map<string, DirNode> dirs;
+		map<string, FileNode> files;
+		vector<Span> scope_marks;
+		set<string> namespaces;   // 声明过的命名空间全名
+		map<string, PartDef> parts;
+		BookDef book;
+		vector<string> order;     // essay 先序：页序与装配序的唯一来源
+		string main_file;         // 报错用的主源文件名
+	};
+
+	// files 的键：同名但类型不同是两个文件（x.c 与 x.py）。
+	inline string file_key(const string& name, const string& type) {
+		return name + '\x1f' + type;
+	}
+~@
+
+<< 挂载的坐标 >>= @
 	// 一次实例化：把某个 chunk 贴到这里。
 	struct Inst {
 		string name;      // 写在 << >> 里的名字（可能还没加前缀）
@@ -116,6 +140,7 @@ v2 靠字符串前缀（`\x01`、`\x02`）在文本里打标记，展开时再�
 	// 一个分片在源里的范围。加分片之后，一个对象在同一篇里可能有好几段，
 	// weave 要把它们各自摆回散文之间，光靠 line/end_line 一对数字不够。
 	struct Span {
+		string file;
 		int begin = 0;
 		int end = 0;
 	};
@@ -144,7 +169,9 @@ v2 靠字符串前缀（`\x01`、`\x02`）在文本里打标记，展开时再�
 		bool touched = false;
 		vector<Span> spans;
 	};
+~@
 
+<< 目录中的位置 >>= @
 	// 清单树的一项：一个子部，或一篇 essay。顺序就是孩子们的出现顺序。
 	struct Kid {
 		bool is_part = false;
@@ -190,25 +217,6 @@ v2 靠字符串前缀（`\x01`、`\x02`）在文本里打标记，展开时再�
 		vector<string> order;    // 先序展开的篇路径：页序、装配序共用
 		string file;             // book 定义写在哪：vendor 跟着它定位
 	};
-
-	// 整份文档：一张表 + 两棵树。
-	// 表：全名 → 下标；物理树：dir 的挂载、file 的接线；清单树：book/part/essay。
-	struct Document {
-		vector<Chunk> chunks;
-		map<string, size_t> index;
-		map<string, DirNode> dirs;
-		map<string, FileNode> files;
-		set<string> namespaces;   // 声明过的命名空间全名
-		map<string, PartDef> parts;
-		BookDef book;
-		vector<string> order;     // essay 先序：页序与装配序的唯一来源
-		string main_file;         // 报错用的主源文件名
-	};
-
-	// files 的键：同名但类型不同是两个文件（x.c 与 x.py）。
-	inline string file_key(const string& name, const string& type) {
-		return name + '\x1f' + type;
-	}
 ~@
 
 `files` 用「名字 + 类型」做键，因为 `file<c> util` 与 `file<h> util` 是两个产物。`dirs` 只用名字：两个同名目录没法共存于同一父目录，全局唯一更省事。
@@ -274,8 +282,17 @@ v2 靠字符串前缀（`\x01`、`\x02`）在文本里打标记，展开时再�
 
 	// ---- 综合（tangle.cpp）----
 	// 带 file/at_line：解析失败时要指回"写错的那一行"，而名字本身不知道自己写在哪。
+	string reference_name(const string& name, const vector<string>& ns);
 	size_t resolve(const Document& doc, const string& name, const vector<string>& ns,
 	               const string& file, int at_line);
+	struct OutputLine {
+		string text;
+		string src;
+		int no = 0;
+		size_t chunk = SIZE_MAX;
+	};
+	vector<OutputLine> file_lines(const Document& doc, const FileNode& f, size_t& budget);
+	string json_str(const string& s);
 	string file_text(const Document& doc, const FileNode& f, bool line_mode);
 	int tangle(const Document& doc, const string& outdir, bool line_mode);
 

@@ -104,7 +104,7 @@
 
 `prefix_after` 用字符串扫描而不是正则：要改的只有两处字面前缀，`std::regex` 又慢又难读，为这两处不值得。
 
-图是内联的，不是 `<img src="x.svg">`：一份 HTML 双击就能看，不依赖旁边的文件，也不依赖服务。
+图是内联的，不是 `<img src="x.svg">`：看图不必再去找一份单独的 SVG 文件，也不依赖服务。
 
 ## 四、公式：交给 KaTeX，但要 MathML
 
@@ -162,6 +162,7 @@ KaTeX 只在构建时用一次：它的 JS 在 `tangle/vendor/`（`make deps` �
 
 	// 一次进程算完一页的公式。返回 false 表示"这条路走不通"，调用方保留原文。
 	bool katex_many(const vector<MathItem>& items, vector<string>& out, const string& vendor) {
+		if (!std::filesystem::exists(vendor + "/package.json")) return false;
 		// 模板必须把 XXXXXX 留在最后：mkstemp 只认这个后缀，多一个 .js 就返回 -1，
 		// 而 -1 在这里的表现是"公式全都不渲染"，看起来像 KaTeX 不认那些式子。
 		char script[] = "/tmp/nw-katex-XXXXXX";

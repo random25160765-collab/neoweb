@@ -110,6 +110,7 @@ v3 的 `weave` 不再有 `-b`：书的目录是源里的 `book` 结构，跟着 
 				for (char c : v) {
 					if (!std::isdigit(static_cast<unsigned char>(c)))
 						throw Error("nw", 0, "端口不是数字：" + v);
+					if (p > 6553) throw Error("nw", 0, "端口超出范围：" + v);
 					p = p * 10 + (c - '0');
 				}
 				if (p <= 0 || p > 65535) throw Error("nw", 0, "端口超出范围：" + v);
@@ -252,7 +253,7 @@ v3 的 `weave` 不再有 `-b`：书的目录是源里的 `book` 结构，跟着 
 		// 不覆盖：初始化只该在空处发生。先查全，再写第一个字节。
 		for (const auto& f : files) {
 			string p = dir + "/" + f.path;
-			if (std::ifstream(p)) throw Error(p, 0, "已存在，不覆盖；换一个目录，或先删掉它");
+			if (std::filesystem::exists(p) || std::filesystem::is_symlink(p)) throw Error(p, 0, "已存在，不覆盖；换一个目录，或先删掉它");
 		}
 		std::filesystem::create_directories(dir);
 		for (const auto& f : files) {

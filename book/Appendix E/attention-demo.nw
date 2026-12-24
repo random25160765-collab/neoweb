@@ -1,0 +1,96 @@
+# 看不见整行，怎么算 softmax
+
+把一行分数分成两段。读完第一段，以其中最大值作基准，先把所有指数加起来。第二段里忽然出现一个更大的分数。第一段的工作要推倒重来吗？
+
+设旧基准为 $m$，新基准为 $m'$。每个旧项都能乘同一个修正系数。
+
+$$e^{x-m'}=e^{x-m}e^{m-m'}$$
+
+分母是一串指数之和，分子是同样的指数对值向量做的加权和。它们都乘上这个系数，就可以继续累加，无须回去再看旧分数。
+
+!! attn_demo::
+
+## 故意留一截尾巴
+
+选 97 个位置，每块只装 32 个，最后一块恰好只有一个有效位置。再加一组 17 和一组恰好填满的 64。用 PyTorch 算出完整矩阵作为独立对照。例子限于单头、非因果、连续存储的半精度输入。
+
+<< 小矩阵对照 >>= @
+	def check(n, d=32):
+	    q, k, v = [torch.randn((n, d), device="cuda", dtype=torch.float16)
+	               for _ in range(3)]
+	    output = torch.empty_like(q)
+	    attention[(triton.cdiv(n, 32),)](q, k, v, output, n, d ** -0.5, D=d, B=32)
+	    scores = (q.float() @ k.float().T) * (d ** -0.5)
+	    expected = scores.softmax(dim=1) @ v.float()
+	    torch.testing.assert_close(output.float(), expected, atol=0.002, rtol=0.002)
+	    print(f"N={n}: {float((output.float() - expected).abs().max()):.6g}")
+
+
+	if __name__ == "__main__":
+	    torch.manual_seed(7)
+	    for n in (17, 64, 97):
+	        check(n)
+~@
+
+## 循环携带什么
+
+一组程序处理 B 个查询位置。把维度留给编译器，长度留到运行时。循环外先取查询，循环内每次只读一块键和值。真正跨越迭代边界的是最大值、分母和未归一化的向量。
+
+<< 逐块扫描 >>= @
+	@triton.jit
+	def attention(Q, K, V, Out, n, scale, D: tl.constexpr, B: tl.constexpr):
+	    rows = tl.program_id(0) * B + tl.arange(0, B)
+	    cols = tl.arange(0, D)
+	    offsets = rows[:, None] * D + cols[None, :]
+	    q = tl.load(Q + offsets, mask=rows[:, None] < n, other=0.0)
+	    m = tl.full([B], -float("inf"), tl.float32)
+	    denom = tl.zeros([B], tl.float32)
+	    acc = tl.zeros([B, D], tl.float32)
+	    for start in range(0, n, B):
+	        << 只让真实的键参加竞争 >>
+	        << 换基准 >>
+	    tl.store(Out + offsets, acc / denom[:, None], mask=rows[:, None] < n)
+~@
+
+只给越界的键补零仍然不够。零向量的分数是零，取指数后照样会占去一份权重。要在求最大值之前把无效分数换成负无穷。
+
+<< 只让真实的键参加竞争 >>= @
+	keys = start + tl.arange(0, B)
+	ptr = keys[:, None] * D + cols[None, :]
+	valid = keys[:, None] < n
+	k = tl.load(K + ptr, mask=valid, other=0.0)
+	v = tl.load(V + ptr, mask=valid, other=0.0)
+	score = tl.dot(q, tl.trans(k)) * scale
+	score = tl.where(keys[None, :] < n, score, -float("inf"))
+~@
+
+两条累加式共享 `correction`。点积前把概率转成半精度，分母和累加器保留单精度，因此和完整单精度参考值之间会有小的舍入误差。
+
+<< 换基准 >>= @
+	next_m = tl.maximum(m, tl.max(score, 1))
+	correction = tl.exp(m - next_m)
+	weight = tl.exp(score - next_m[:, None])
+	denom = denom * correction + tl.sum(weight, 1)
+	acc = acc * correction[:, None] + tl.dot(weight.to(tl.float16), v)
+	m = next_m
+~@
+
+## 缩进也是接口
+
+两个循环内的块都从左边界开始写，实例的缩进把它们放进同一个循环。运行 `python3 tangle/examples/attention_demo.py` 需要可用的 CUDA 设备以及带 CUDA 的 PyTorch 和 Triton。若手边没有设备，可以先对照源码视图检查最后一条写回落在循环内还是循环外。
+
+<< 导入 >>= @
+	import torch
+	import triton
+	import triton.language as tl
+~@
+
+file<py> attention_demo @
+	<< 导入 >>
+	<< 逐块扫描 >>
+	<< 小矩阵对照 >>
+~@
+
+~::
+
+dir examples += file<py> attention_demo;

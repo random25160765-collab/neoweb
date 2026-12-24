@@ -77,17 +77,17 @@ SRC := $(shell find book -name '*.nw' | sort | sed 's/ /\\ /g')
 make crosscheck
 ```
 
-它做的是：用破点重新铺一遍到临时目录，与工作区的 `tangle/` 逐字节比对。
+最早的办法是用破点重新铺一遍到临时目录，与工作区的 `tangle/` 逐字节比对。
 
 比对时要排除几样东西：`build/`（编译器写的）、`syntaxes/`（`gen-grammar.js` 写的）、`node_modules/` 与 `package-lock.json`（`npm` 写的）、`vendor/`（`make deps` 取来的 KaTeX，连 npm 都不是）、`icons/icon.png` 与 `LICENSE`（构建从仓库根拷的）、`*.vsix`（`vsce` 打的）。它们不是 tangle 的输出，而是 tangle 输出的下游，下游不该参与上游的对账，否则每次比对都会因为二进制不一样而失败，而那个失败没有任何信息量。
 
-排除名单会长，这不是漏洞，而是判据在起作用：每多一条，都对应一件 tangle 不负责的事。反过来说，`tangle/` 里只要出现一条绕过 tangle 生成的文件，这条命令就该知道。
+排除名单会随着项目生长，今天多一个插件，明天多一套阅读器资源。漏掉一项，两个实现明明相同也会报错。排除范围写宽了，真正的差异又会从眼前溜走。于是现在让破点和自举程序各领一个空目录，分别装配同一批输入。两个目录里的每一个字节都该参加比较。
 
 这防的不是自举失败，自举失败会当场报错。它防的是破点悄悄僵化：语法的某一处改了，`nw` 改了，`bootstrap.py` 忘了。那时 `make` 依然能过（因为用的是 `nw`），只有下一次从零开始的人会撞上。这种事在自举系统里几乎必然发生一次，所以得有命令守着。
 
 `crosscheck` 通过的那一刻叫定点：两个实现对同一份源给出同一棵树。定点不是永久状态，改一次语法就要重新打一次。
 
-`check` 与 `test` 分工不同。`make check` 读的是书，跑的是 `nw tangle --check`：重复实现、未实现的引用、挂载冲突、书与部对不上，错在源里，而且一个字节都不写。`make test` 读的是破点：四十六个小用例，喂给它的都是构造出来的 `.nw` 片段，不碰这本书；每份片段另配一本书收它，所以顺序规则也在用例里。前者保证这一版的书自洽，后者保证换台机器时那个 Python 实现还认得出同一套语法。
+`check` 与 `test` 分工不同。`make check` 读的是书，跑的是 `nw tangle --check`：重复实现、未实现的引用、挂载冲突、书与部对不上，错在源里，而且一个字节都不写。`make test` 先用五十一个小用例检查破点。片段另配一本书收它，所以顺序规则也在用例里。接着用编译出来的 `nw` 跑八项集成测试。其中一项直接从第二章《两张纸，一个程序》取出两篇原稿，生成 C 程序，编译、运行，再核对网页上的跨篇链接。前者查这一版的书是否自洽，后者还要看读者照着书写，能否跑出书里说的结果。
 
 ## 六、篇的路径里有空格
 
@@ -100,9 +100,13 @@ make crosscheck
 	CXXFLAGS ?= -std=c++17 -Wall -Wextra
 	# pkg-config 给两样东西：头文件路径（--cflags）与链接参数（--libs）。只取后者会漏一样——
 	# Homebrew 的 cmark-gfm 是 keg-only，头不在默认搜索路径里，只在 #include 处失败。
-	PKGS      = libcmark-gfm source-highlight
-	CXXFLAGS += $(shell pkg-config --cflags $(PKGS) 2>/dev/null)
-	LIBS     := $(shell pkg-config --libs $(PKGS) 2>/dev/null)
+	PKGS = libcmark-gfm
+	ifneq ($(shell pkg-config --exists source-highlight && echo yes),)
+	PKGS += source-highlight
+	CPPFLAGS += -DNW_COLOR
+	endif
+	CPPFLAGS += -Itangle/build $(shell pkg-config --cflags $(PKGS))
+	LIBS := $(shell pkg-config --libs $(PKGS))
 	# 篇的路径带空格，make 按空白切词：把空格转义，make 与 sh 两边都认这个写法。
 	SRC      := $(shell find book -name '*.nw' | sort | sed 's/ /\\ /g')
 	# 二进制是 tangle 产物的下游，跟着产物一起放在 tangle/ 下。
@@ -126,7 +130,7 @@ make crosscheck
 	# 抄了就等着哪次发版只改了一处。用 = 而不是 :=，读的时候产物已经铺好了。
 	VERSION   = $(shell node -p "require('./$(EDITOR)/package.json').version")
 
-	.PHONY: all install check test web md serve deps ext vsix crosscheck clean
+	.PHONY: grammar all install check test web md serve deps ext vsix crosscheck clean
 
 	all: $(NW)
 
@@ -141,7 +145,8 @@ make crosscheck
 		@touch $@
 
 	$(NW): .tangle-stamp
-		$(CXX) $(CXXFLAGS) -o $@ tangle/*.cpp $(LIBS)
+		python3 tangle/embed.py
+		$(CXX) $(CPPFLAGS) $(CXXFLAGS) -o $@ tangle/*.cpp $(LIBS)
 
 	# 唯一一个往仓库外写东西的目标。两种装法各管一种情形：
 	# 目标已经是软链 → 只更新指向（开发时的装法，重编即生效）；
@@ -163,8 +168,9 @@ make crosscheck
 	check: $(NW)
 		@$(NW) tangle --check $(SRC)
 
-	test:
+	test: $(NW)
 		python3 test_bootstrap.py
+		python3 tests/integration.py
 
 	web: $(NW)
 		@$(NW) weave -o weave $(SRC)
@@ -174,16 +180,7 @@ make crosscheck
 	md: $(NW)
 		@$(NW) weave --markdown -o weave-md $(SRC)
 
-	# 端口被占是常态：上一轮的预览还开着，或者别的服务。所以先让开再起。
-	# `[n]w serve` 这个写法是为了不匹配到执行它的那个 shell 自己的命令行——
-	# 直接写 "nw serve"，pkill 会把自己连锅端掉，表现是 make 悄无声息地死了。
-	# 占着端口的若不是我们的 nw，再按端口清一次：这一条有代价，真拿这个端口跑
-	# 别的服务，它也会被杀掉。端口是显式的，就别混用。
 	serve: web
-		@-pkill -f "[n]w serve" >/dev/null 2>&1 || true
-		@sleep 0.3
-		@-command -v fuser >/dev/null 2>&1 && fuser -k $(PORT)/tcp >/dev/null 2>&1 || true
-		@sleep 0.2
 		@$(NW) serve -p $(PORT) weave
 
 	# npm 的源因机器而异：国内镜像、公司私服、代理都算。这里不替人挑一个，
@@ -218,29 +215,29 @@ make crosscheck
 	# 开发时装法：把目录软链进扩展位置。名字是 <publisher>.<name>-<version>，
 	# 三样都得与清单一致；错一处就成了另一个扩展——旧的那份还在，新的不生效，
 	# 表现是"改了没反应"，最难查的一种。
-	ext: $(EDITOR)/icons/icon.png $(EDITOR)/LICENSE | .tangle-stamp
+	ext: grammar $(EDITOR)/icons/icon.png $(EDITOR)/LICENSE | .tangle-stamp
 		@mkdir -p $(VSCODE)
 		@ln -sfn $(CURDIR)/$(EDITOR) $(VSCODE)/random25160765-collab.nw-$(VERSION)
 
+	grammar: .tangle-stamp
+		node $(EDITOR)/tools/gen-grammar.js
+
 	# 出安装包。依赖与语法都得在场：缺依赖，装到别人机器上块体着色是关的；
 	# 缺语法，连高亮都没有，而这两样恰恰都不由 tangle 管。
-	vsix: deps $(EDITOR)/icons/icon.png $(EDITOR)/LICENSE
+	vsix: grammar deps $(EDITOR)/icons/icon.png $(EDITOR)/LICENSE
 		@test -f $(EDITOR)/syntaxes/nw.tmLanguage.json || \
 		  { echo "缺 $(EDITOR)/syntaxes/nw.tmLanguage.json：先跑 node $(EDITOR)/tools/gen-grammar.js"; exit 1; }
 		cd $(EDITOR) && npx --yes @vscode/vsce package --out ../nw-$(VERSION).vsix
 
 	# 破点与自举的产物逐字节相同：否则"哪一份才是对的"就没人答得上来。
-	# 排除的是下游：编译出的 build/、Node 生成的 syntaxes/、npm 写的 node_modules 与
-	# package-lock.json、构建拷进来的图标与 LICENSE、打出来的 .vsix——破点一样都不产出。
 	crosscheck: $(NW)
-		@rm -rf /tmp/nw-boot
-		@$(BOOT) tangle -o /tmp/nw-boot $(SRC) > /dev/null
-		@diff -r -x build -x syntaxes -x node_modules -x package-lock.json \
-		  -x icon.png -x LICENSE -x '*.vsix' -x vendor \
-		  tangle /tmp/nw-boot && echo "crosscheck ok：破点与自举的产物一致"
+		@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+		$(BOOT) tangle -o "$$tmp/boot" $(SRC) >/dev/null; \
+		$(NW) tangle -o "$$tmp/native" $(SRC) >/dev/null; \
+		diff -r "$$tmp/boot" "$$tmp/native"; echo "crosscheck ok"
 
 	clean:
-		rm -rf tangle weave weave-md .tangle-stamp /tmp/nw-boot
+		rm -rf tangle weave weave-md .tangle-stamp
 ~@
 
 `sed 's/ /\\ /g'` 里那两个反斜杠是两个语言两层的事：`sed` 要一个反斜杠，写成 `\\`；而这段文字在 `$(shell …)` 里，交给 sh 之前不经 `make` 的转义。写错一层的表现是路径里多出一个反斜杠，`find` 找不到文件，报错却指向一行看起来完全正确的路径。
@@ -265,12 +262,12 @@ make crosscheck
 
 - `node_modules`（`deps`）：别人的代码。产物里出现它就是往仓库里塞一份第三方的副本，而且是一份没人知道版本的副本。
 - `vendor/katex`（`deps` 顺带取的）：公式排版的那份 JS。它只在 `weave` 时用一次，用完就不该再出现在任何产物里，所以它连 `node_modules` 都不进，单独躺在 `tangle/vendor/`。`deps` 用 `npm pack` 取 tarball 再解，比 `npm install` 少一层 `package.json` 的改动。
-- `syntaxes/nw.tmLanguage.json`（`vsix` 里查它在不在）：生成器的产物。它的源头在 `gen-grammar.js`，所以 `vsix` 不替它跑，只在缺席时停下来说清楚缺什么；静默打一个没有语法的包，装上去的人看到的是高亮坏了，而不是少跑了一条命令。
+- `syntaxes/nw.tmLanguage.json`（`make grammar`）：生成器的产物。它的源头在 `gen-grammar.js`，所以 `ext` 和 `vsix` 都会先跑生成器，打包前还要确认文件确实存在。静默打一个没有语法的包，装上去的人看到的是高亮坏了，而不是少跑了一条命令。
 - `icons/icon.png` 与 `LICENSE`（`cp` 两条）：仓库级事实，包内只需要副本。图标是二进制，硬塞进 `.nw` 会让一份 tex 源里躺着一串 base64；LICENSE 是仓库根那一条 GPL，包里不该有第二份被编辑过的文本。
 
 版本号从清单里现读（`VERSION` 用 `=`，不是 `:=`）：`package.json` 里那一处是唯一的真相，Makefile 里再抄一份，等于给自己排了一次"发版时忘了改"。
 
-`crosscheck` 也因此多排除几样。判据没变，还是那句"下游不该参与上游的对账"：`node_modules`、`syntaxes/`、拷进来的图标与 `LICENSE`、打出来的 `.vsix`，破点一样都不产出，把它们算进比对只会制造噪声。
+这也是 `crosscheck` 改用两个空目录的缘故。判据没变，还是那句"下游不该参与上游的对账"：`node_modules`、`syntaxes/`、拷进来的图标与 `LICENSE`、打出来的 `.vsix`，破点一样都不产出，把它们算进比对只会制造噪声。
 
 ## 八、从零开始
 
@@ -282,7 +279,7 @@ make serve      # 本地预览（端口被占就 make serve PORT=8081）
 make crosscheck # 两个实现是否还一致
 ```
 
-第一条 `make` 之后，破点就退休了。它只在两种时刻出现：第一次，和换了台机器。
+第一条 `make` 之后，日常构建交给编译出来的 `nw`。换到一台新机器，或者运行 `make crosscheck`，破点又会出场。
 
 想单独跑一次破点也可以，但要记得把布局指对：
 

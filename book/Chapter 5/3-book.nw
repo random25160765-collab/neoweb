@@ -24,10 +24,6 @@ v3 把顺序放回源里：`book`、`part`、`essay` 都是语法。这带来一
 `build_book` 是唯一入口。它不重新推导顺序，直接把 `doc.order` 抄过来：顺序只有一份，页序、装配序、上下章都从它来。
 
 << 目录 >>= @
-	}  // namespace
-
-	namespace {
-
 	// 定义期的一部 → 渲染期的一部。kids 按书写顺序递归。
 	// open 记祖先链：环在 merge 里已经报过，这里不再报一次，只求别转死。
 	Part fill_part(const Document& doc, const string& key, set<string>& open) {
@@ -44,7 +40,9 @@ v3 把顺序放回源里：`book`、`part`、`essay` 都是语法。这带来一
 				out.kids.push_back(fill_part(doc, k.key, open));
 				continue;
 			}
-			out.files.push_back(k.key);
+			Part leaf;
+			leaf.files.push_back(k.key);
+			out.kids.push_back(std::move(leaf));
 		}
 		open.erase(key);
 		return out;
@@ -54,6 +52,12 @@ v3 把顺序放回源里：`book`、`part`、`essay` 都是语法。这带来一
 
 	// 定义树 → 渲染树。顺序直接复用 doc.order：先序展开只做一次。
 	Book build_book(const Document& doc) {
+		colliding_names.clear();
+		set<string> names;
+		for (const auto& path : doc.order) {
+			string base = std::filesystem::path(path).stem().string();
+			if (!names.insert(base).second) colliding_names.insert(base);
+		}
 		Book b;
 		b.title = doc.book.title.empty() ? doc.book.name : doc.book.title;
 		b.file = doc.book.src_file;
@@ -83,12 +87,25 @@ v3 把顺序放回源里：`book`、`part`、`essay` 都是语法。这带来一
 标题不用另写。每篇的第一行就是 `# 数据模型` 这样的标题，作者已经写过一次；再在书里写一遍，等于给同一件事存两份。`book` 与 `part` 上的 `name` 行与此不冲突：它给的是部的名字，不是篇的。
 
 << 篇的身份 >>= @
-	// 篇路径 → 文件名：取基名、去掉 .nw。同名会在 weave 里查出来报错。
+	set<string> colliding_names;
+	// 篇路径 → 文件名：取基名、去掉 .nw。同名情况已在 build_book 里统计。
 	string slug(const string& src) {
 		size_t slash = src.find_last_of("/\\");
 		string base = slash == string::npos ? src : src.substr(slash + 1);
 		size_t dot = base.rfind('.');
 		if (dot != string::npos) base = base.substr(0, dot);
+		// 普通文件沿用原链接。保留页、重名篇和特殊字符使用稳定路径编码。
+		if (base.empty() || base == "tree" || base == "index" || base == "source" ||
+		    base == "graph" || base.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != string::npos ||
+		    colliding_names.count(base)) {
+			string id = "p.";
+			for (unsigned char c : src) {
+				const char* digits = "0123456789abcdef";
+				id += digits[c >> 4];
+				id += digits[c & 15];
+			}
+			return id;
+		}
 		return base;
 	}
 
@@ -110,13 +127,13 @@ v3 把顺序放回源里：`book`、`part`、`essay` 都是语法。这带来一
 	}
 ~@
 
-`slug` 只用基名，所以 `book/Chapter 3/1-types.nw` 落成 `1-types.html`，短、可读、可以手敲。代价是不同目录下的同名篇会撞车：`Chapter 2/2-types` 与 `Chapter 3/2-types` 会抢同一个文件。v3 的办法不是自动加前缀（那样 URL 会变成 `Chapter-3-1-types.html` 这种只有机器看得懂的东西），而是撞了就报错；名字撞车是书的结构问题，该由人决定谁改名。
+`book/Chapter 3/1-types.nw` 落成 `1-types.html`，短、可读、可以手敲。代价是不同目录下的同名篇会撞车，譬如 `Chapter 2/2-types.nw` 与 `Chapter 3/2-types.nw`。最初遇到这种情形就报错，作者只好回去改名。现在保留普通短名，只在重名、占用站点保留名或含特殊字符时，把整条源路径的字节编码成十六进制。两个同名篇都用长名，调换次序也不会把旧链接交给另一篇。
 
 ## 四、这一篇到哪为止
 
 书能建出来了，身份也有了。还差最后一篇：谁来把这两样接上，做出左栏、前后章、目录页，并写盘。
 
-验收仍是编译（豁免照旧）：
+这一篇写完时，验收仍是编译，豁免照旧。
 
 ```
 python3 bootstrap.py tangle -o /tmp/w5 book/skeleton.nw "book/Chapter 3"/*.nw book/Chapter\ 4/1-cli.nw book/Chapter\ 5/*.nw

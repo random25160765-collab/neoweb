@@ -146,6 +146,8 @@ file<cpp> util @
 		std::ofstream out(path, std::ios::binary);
 		if (!out) throw Error(path, 0, "写不了文件");
 		out << text;
+		out.close();
+		if (!out) throw Error(path, 0, "文件未能完整写入");
 	}
 ~@
 

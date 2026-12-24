@@ -41,9 +41,13 @@ v3 取消回退：含 `::` 的是全名，直接查；不含的拼上写这一�
 << 解析名字 >>= @
 	// 名字 → 下标。含 :: 的是全名，直接查；不含的拼上写这一行时所在的命名空间。
 	// 不回退：v2 会逐级向上找，v3 不找——名字只有一种读法。
+	string reference_name(const string& name, const vector<string>& ns) {
+		return name.find("::") == string::npos ? join_ns(ns, name) : name;
+	}
+
 	size_t resolve(const Document& doc, const string& name, const vector<string>& ns,
 	               const string& file, int at_line) {
-		string full = name.find("::") == string::npos ? join_ns(ns, name) : name;
+		string full = reference_name(name, ns);
 		auto it = doc.index.find(full);
 		if (it == doc.index.end())
 			throw Error(file, at_line, "未定义的 chunk：" + full);
@@ -86,6 +90,50 @@ v3 取消回退：含 `::` 的是全名，直接查；不含的拼上写这一�
 	void walk(const Document& doc, const string& root, const string& prefix, const DirNode& d,
 	          bool line_mode, bool dry, set<string>& seen, int& written, vector<Error>& errors);
 
+	<< 逐边查环 >>
+	}  // namespace
+
+	// 检查：只读 Document，不建目录、不写一个字节。
+	Report check(const Document& doc) {
+		Report r;
+
+		// ① top：没有它就没有根。
+		auto top = doc.dirs.find("top");
+		if (top == doc.dirs.end())
+			r.errors.push_back(
+			    Error(doc.main_file, 0, "缺少 dir top @（tangle 的根只能由 @ 建立）").where());
+		else if (!top->second.declared)
+			r.errors.push_back(
+			    Error(doc.main_file, 0, "top 必须先 dir top @（tangle 的根只能由 @ 建立）").where());
+
+		<< 检查挂载 >>
+		// ③ 命名空间与 chunk 撞名：读的人没法从名字判断说的是哪一个。
+		for (const string& ns : doc.namespaces)
+			if (doc.index.count(ns))
+				r.errors.push_back(Error(doc.main_file, 0, "命名空间 " + ns + " 与同名 chunk 冲突").where());
+
+		// ④ 实例：未定义、环，以及每个块被引了几次（零次就是不可达）。
+		vector<int> mounted;
+		walk_chunks(doc, mounted, r.errors);
+		for (size_t i = 0; i < doc.chunks.size(); ++i)
+			if (mounted[i] == 0)
+				r.warnings.push_back(Error(doc.chunks[i].src_file, doc.chunks[i].line,
+				                           "chunk " + doc.chunks[i].name + " 不可达（实现了但没有实例化）")
+				                          .where());
+
+		// ⑤ 路径：走同一棵树，只是不落盘。
+		if (top != doc.dirs.end() && top->second.declared) {
+			set<string> seen;
+			int written = 0;
+			vector<Error> errs;
+			walk(doc, "", "", top->second, false, true, seen, written, errs);
+			for (const Error& e : errs) r.errors.push_back(e.where());
+		}
+		return r;
+	}
+~@
+
+<< 逐边查环 >>= @
 	// 实例计数与环：一趟下标 DFS，每个块只展开一次。
 	// 不调用 expand：它按路径复制文本，diamond 上是指数；检查要的是每条边看一次。
 	void walk_chunks(const Document& doc, vector<int>& mounted, vector<string>& errors) {
@@ -148,78 +196,42 @@ v3 取消回退：含 `::` 的是全名，直接查；不含的拼上写这一�
 			}
 		}
 	}
+~@
 
-	}  // namespace
-
-	// 检查：只读 Document，不建目录、不写一个字节。
-	Report check(const Document& doc) {
-		Report r;
-
-		// ① top：没有它就没有根。
-		auto top = doc.dirs.find("top");
-		if (top == doc.dirs.end())
-			r.errors.push_back(
-			    Error(doc.main_file, 0, "缺少 dir top @（tangle 的根只能由 @ 建立）").where());
-		else if (!top->second.declared)
-			r.errors.push_back(
-			    Error(doc.main_file, 0, "top 必须先 dir top @（tangle 的根只能由 @ 建立）").where());
-
-		// ② 挂载：挂两次是错误，定义了没挂是警告。top 是根，不参与"未挂载"。
-		map<string, int> dir_hits;
-		map<string, int> file_hits;
-		for (const auto& kv : doc.dirs)
-			for (const Mount& mt : kv.second.mounts) {
-				if (mt.is_dir)
-					++dir_hits[mt.name];
-				else
-					++file_hits[file_key(mt.name, mt.type)];
-			}
-		for (const auto& kv : doc.dirs) {
-			if (kv.first == "top") continue;
-			int n = dir_hits.count(kv.first) ? dir_hits[kv.first] : 0;
-			if (n > 1)
-				r.errors.push_back(Error(doc.main_file, 0,
-				                         "dir " + kv.first + " 挂载了 " + std::to_string(n) +
-				                             " 次（声明位置唯一）")
-				                        .where());
-			else if (n == 0 && kv.second.touched)
-				r.warnings.push_back(Error(doc.main_file, 0, "dir " + kv.first + " 已定义但未挂载").where());
+<< 检查挂载 >>= @
+	// ② 挂载：挂两次是错误，定义了没挂是警告。top 是根，不参与"未挂载"。
+	map<string, int> dir_hits;
+	map<string, int> file_hits;
+	for (const auto& kv : doc.dirs)
+		for (const Mount& mt : kv.second.mounts) {
+			if (mt.is_dir && mt.name == "top")
+				r.errors.push_back(Error(mt.file, mt.line, "top 不能挂到目录下").where());
+			else if (mt.is_dir)
+				++dir_hits[mt.name];
+			else
+				++file_hits[file_key(mt.name, mt.type)];
 		}
-		for (const auto& kv : doc.files) {
-			string label =
-			    kv.second.name + "<" + (kv.second.type.empty() ? string("无类型") : kv.second.type) + ">";
-			int n = file_hits.count(kv.first) ? file_hits[kv.first] : 0;
-			if (n > 1)
-				r.errors.push_back(Error(doc.main_file, 0,
-				                         "file " + label + " 挂载了 " + std::to_string(n) + " 次")
-				                        .where());
-			else if (n == 0 && kv.second.touched)
-				r.warnings.push_back(Error(doc.main_file, 0, "file " + label + " 已定义但未挂载").where());
-		}
-
-		// ③ 命名空间与 chunk 撞名：读的人没法从名字判断说的是哪一个。
-		for (const string& ns : doc.namespaces)
-			if (doc.index.count(ns))
-				r.errors.push_back(Error(doc.main_file, 0, "命名空间 " + ns + " 与同名 chunk 冲突").where());
-
-		// ④ 实例：未定义、环，以及每个块被引了几次（零次就是不可达）。
-		vector<int> mounted;
-		walk_chunks(doc, mounted, r.errors);
-		for (size_t i = 0; i < doc.chunks.size(); ++i)
-			if (mounted[i] == 0)
-				r.warnings.push_back(Error(doc.chunks[i].src_file, doc.chunks[i].line,
-				                           "chunk " + doc.chunks[i].name + " 不可达（实现了但没有实例化）")
-				                          .where());
-
-		// ⑤ 路径：走同一棵树，只是不落盘。
-		if (top != doc.dirs.end() && top->second.declared) {
-			set<string> seen;
-			int written = 0;
-			vector<Error> errs;
-			walk(doc, "", "", top->second, false, true, seen, written, errs);
-			for (const Error& e : errs) r.errors.push_back(e.where());
-		}
-		return r;
+	for (const auto& kv : doc.dirs) {
+		if (kv.first == "top") continue;
+		int n = dir_hits.count(kv.first) ? dir_hits[kv.first] : 0;
+		if (n > 1)
+			r.errors.push_back(Error(doc.main_file, 0,
+			                         "dir " + kv.first + " 挂载了 " + std::to_string(n) +
+			                             " 次（声明位置唯一）")
+			                        .where());
+		else if (n == 0 && kv.second.touched)
+			r.warnings.push_back(Error(doc.main_file, 0, "dir " + kv.first + " 已定义但未挂载").where());
+	}
+	for (const auto& kv : doc.files) {
+		string label =
+		    kv.second.name + "<" + (kv.second.type.empty() ? string("无类型") : kv.second.type) + ">";
+		int n = file_hits.count(kv.first) ? file_hits[kv.first] : 0;
+		if (n > 1)
+			r.errors.push_back(Error(doc.main_file, 0,
+			                         "file " + label + " 挂载了 " + std::to_string(n) + " 次")
+			                        .where());
+		else if (n == 0 && kv.second.touched)
+			r.warnings.push_back(Error(doc.main_file, 0, "file " + label + " 已定义但未挂载").where());
 	}
 ~@
 
@@ -246,12 +258,6 @@ $$
 << 展开 >>= @
 	namespace {
 
-	// 一行产物：文本，加上"它来自哪一篇的第几行"（--debug 的 #line 用）。
-	struct Out {
-		string text;
-		string src;
-		int no = 0;
-	};
 
 	// 展开时的一帧：展开哪一块、这一块的下一条 line、这一层的缩进。
 	// 缩进存在帧里，因为它由进入的路径决定；退出时整帧丢掉，不必"恢复上一层"。
@@ -261,9 +267,14 @@ $$
 		string indent;   // 这一层的缩进
 	};
 
+	<< 沿路径展开 >>
+	}  // namespace
+~@
+
+<< 沿路径展开 >>= @
 	// 把一块展开成行：显式栈（缩进叠加），普通行加上缩进原样贴。
 	// active 是祖先链，不是"访问过的集合"：同一块被两处引用是合法复用。
-	void expand(const Document& doc, size_t root, const string& indent, vector<Out>& out) {
+	void expand(const Document& doc, size_t root, const string& indent, vector<OutputLine>& out, size_t& budget) {
 		if (doc.chunks[root].todo) return;   // 还没写完：展开成空，不把半截代码贴进产物
 		vector<char> active(doc.chunks.size(), 0);   // 按块下标置位：进入 1，退出 0
 		vector<Frame> stack;
@@ -272,7 +283,7 @@ $$
 		auto blank_before = [&out](const string& next) {
 			if (out.empty() || out.back().text.empty()) return;
 			if (!next.empty() && next[0] == '}') return;
-			out.push_back(Out{});
+			out.push_back(OutputLine{});
 		};
 		bool pending_blank = false;   // 刚展开完一个子块：下一行之前补空行
 		active[root] = 1;
@@ -287,13 +298,15 @@ $$
 				continue;
 			}
 			const Line& ln = c.lines[f.next++];
+			if (!budget) throw Error(c.src_file, ln.no, "源码预览超过本书展开预算，请用 nw tangle 生成全文");
+			--budget;
 			if (pending_blank) {
 				blank_before(ln.kind == Line::Inst ? string() : ln.text);
 				pending_blank = false;
 			}
 			if (ln.kind != Line::Inst) {
 				// 空行不加缩进：加了就变成"看着空、其实有空白"的行，diff 会打架。
-				out.push_back({ln.text.empty() ? string() : f.indent + ln.text, c.src_file, ln.no});
+				out.push_back({ln.text.empty() ? string() : f.indent + ln.text, c.src_file, ln.no, f.idx});
 				continue;
 			}
 			size_t t = resolve(doc, ln.name, ln.ns, c.src_file, ln.no);
@@ -306,8 +319,6 @@ $$
 			stack.push_back({t, 0, std::move(ind)});
 		}
 	}
-
-	}  // namespace
 ~@
 
 五处实现上的讲究：
@@ -336,25 +347,16 @@ $$
 
 	}  // namespace
 
-	// 一个文件的内容 = 接线上的实例依次展开。
+	<< 保留来源的行 >>
 	string file_text(const Document& doc, const FileNode& f, bool line_mode) {
-		vector<Out> out;
-		for (const Inst& in : f.body) {
-			vector<Out> part;
-			expand(doc, resolve(doc, in.name, in.ns, in.file, in.line), "", part);
-			if (part.empty()) continue;               // 待办块、空块：不产出，也不留一个孤零零的空行
-			if (!out.empty()) out.push_back(Out{});   // 实例之间空一行
-			// 追加用移动：Out 里是两条 string，深拷贝一份等于白搬一次。
-			out.reserve(out.size() + part.size());
-			for (Out& o : part) out.push_back(std::move(o));
-		}
-
+		size_t budget = SIZE_MAX;
+		auto out = file_lines(doc, f, budget);
 		// 行号：断了才插一条。每行一条 #line，产物就没法读了。
 		string text;
 		string last_src;
 		int last_no = 0;
 		bool numbered = line_mode && c_like(f.type);
-		for (const Out& o : out) {
+		for (const OutputLine& o : out) {
 			if (numbered && o.no > 0) {
 				if (o.src != last_src || o.no != last_no + 1)
 					text += "#line " + std::to_string(o.no) + " \"" + o.src + "\"\n";
@@ -365,6 +367,24 @@ $$
 			text.push_back('\n');
 		}
 		return text;
+	}
+~@
+
+<< 保留来源的行 >>= @
+	// 一个文件的内容 = 接线上的实例依次展开。
+	vector<OutputLine> file_lines(const Document& doc, const FileNode& f, size_t& budget) {
+		vector<OutputLine> out;
+		for (const Inst& in : f.body) {
+			vector<OutputLine> part;
+			expand(doc, resolve(doc, in.name, in.ns, in.file, in.line), "", part, budget);
+			if (part.empty()) continue;               // 待办块、空块：不产出，也不留一个孤零零的空行
+			if (!out.empty()) out.push_back(OutputLine{});   // 实例之间空一行
+			// 追加用移动：OutputLine 里是两条 string，深拷贝一份等于白搬一次。
+			out.reserve(out.size() + part.size());
+			for (OutputLine& o : part) out.push_back(std::move(o));
+		}
+
+		return out;
 	}
 ~@
 
@@ -391,6 +411,7 @@ $$
 		for (const Mount& mt : d.mounts) {
 			string parent = prefix.empty() ? string() : prefix + "/";
 			if (mt.is_dir) {
+				if (mt.name == "top") continue;
 				string dir = parent + mt.name;
 				if (!seen.insert(dir).second) {
 					errors.push_back(Error(mt.file, mt.line, "物理路径冲突：" + dir + " 挂载了不止一次"));

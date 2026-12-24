@@ -83,6 +83,8 @@ class Chunk:
     name: str       # 全名（ns 段 + 短名，:: 连接）
     lines: list
     no: int
+    source: str = ""
+    end_no: int = 0
     mounted: int = 0     # 被实例化次数（check 用）
     todo: bool = False   # 体首行 @todo：还没写完，展开成空
 
@@ -575,6 +577,7 @@ class Parser:
             return
         kind, node = self.block.pop()
         if kind == "chunk":
+            node.end_no = no
             self._dedent(node)
             self.cur_lines = None
             return
@@ -865,6 +868,7 @@ class Document:
                 self.errors.append(
                     f"{sub.fname}:{v.no}: chunk {k} 在两篇里都实现了")
             else:
+                v.source = sub.fname
                 self.chunks[k] = v
         for k, v in sub.dirs.items():
             slot = self.dirs.get(k)
@@ -965,7 +969,7 @@ class Document:
 
         # 8. 物理路径唯一
         seen = {}
-        self._walk_paths("", self.dirs.get("top"), seen)
+        self._walk_paths("", self.dirs.get("top"), seen, {"top"})
         return self.errors, self.warnings
 
     def _scan_instances(self):
@@ -1043,18 +1047,25 @@ class Document:
                 active.add(target.name)
                 stack.append([target, 0, 0])
 
-    def _walk_paths(self, prefix, node, seen):
+    def _walk_paths(self, prefix, node, seen, visited):
         if node is None:
             return
         for mt in node.mounts:
             if mt.kind == "dir":
+                if mt.name == "top":
+                    self.errors.append(f"{self.fname}:{mt.no}: top 不能挂到目录下")
+                    continue
                 path = f"{prefix}{mt.name}"
                 if path in seen:
                     self.errors.append(
                         f"{self.fname}:{mt.no}: 物理路径冲突：{path}")
                 seen[path] = True
                 if mt.name in self.dirs:
-                    self._walk_paths(path + "/", self.dirs[mt.name], seen)
+                    if mt.name in visited:
+                        self.errors.append(f"{self.fname}:{mt.no}: dir {mt.name} 重复挂载或循环挂载")
+                        continue
+                    visited.add(mt.name)
+                    self._walk_paths(path + "/", self.dirs[mt.name], seen, visited)
             else:
                 base = mt.name + (TYPE_SUFFIX.get(mt.type, "") if mt.type else "")
                 path = f"{prefix}{base}"
@@ -1175,6 +1186,8 @@ class Document:
         for name, ch in self.chunks.items():
             chunks[name] = {
                 "line": ch.no,
+                "end": ch.end_no,
+                "file": ch.source or self.fname,
                 "insts": [nm for ln in ch.lines if ln.kind == "inst" for nm in ln.names],
             }
 
@@ -1188,7 +1201,7 @@ class Document:
             }
 
         files = {
-            f"{name}<{typ or ''}>": {"line": f.no, "insts": [i.name for i in f.body]}
+            (f"{name}<{typ}>" if typ else name): {"line": f.no, "insts": [i.name for i in f.body]}
             for (name, typ), f in self.files.items()
         }
         parts = {
@@ -1261,7 +1274,7 @@ def main(argv):
     doc = Document.from_files(paths)
     errors, warnings = doc.check()
     for w in warnings:
-        print("warn:", w)
+        print("warn:", w, file=sys.stderr)
     for e in errors:
         print("error:", e)
     if errors:

@@ -1,0 +1,372 @@
+# 页边留给谁
+
+页边最有用的东西是可以随时找回的上下文。宽屏幕左边留全书，右边留这一篇的标题和块名。窗口再窄一点，先让右栏退出。手机屏幕上，两侧都交还给正文。
+
+<< 样式 >>= @
+	<< 纸面 >>
+	<< 卷首 >>
+	<< 正文与接线 >>
+	<< 浏览器 >>
+	<< 窄屏与纸张 >>
+~@
+
+## 墨色和纸色
+
+把前景、背景、强调色和代码底色各取一个名字。深色模式只替换这几种用色，连卷首那张图也会跟着换纸。系统已有的中文字体决定字形，书里没有外部字体请求。
+
+<< 纸面 >>= @
+	:root {
+	  --paper:#f9f8f3; --surface:#fffefb; --ink:#202324; --soft:#616462;
+	  --line:#d9dad4; --faint:#efefe9; --blue:#284cc8; --wash:#e9edfd;
+	  --code:#f3f3ef; --mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace;
+	  --serif:Georgia,"Noto Serif CJK SC","Songti SC",SimSun,serif;
+	  --header:75px; color-scheme:light;
+	}
+	:root[data-theme=dark] {
+	  --paper:#171a20; --surface:#20242c; --ink:#f1f0e8; --soft:#aab2bf; --line:#353a44;
+	  --faint:#262b32; --blue:#90aeff; --wash:#293959; --code:#1d2129; color-scheme:dark;
+	}
+	*{box-sizing:border-box}
+	[hidden]{display:none!important}
+	body{background:var(--paper);color:var(--ink);font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif;margin:0}
+	a,button{color:inherit;text-decoration:none;cursor:pointer}
+	button,input{font:inherit;color:inherit;border:0;background:none;padding:0}
+	button:hover,a:hover,.selected{color:var(--blue)}
+	button:focus-visible,a:focus-visible{outline:2px solid var(--blue);outline-offset:3px}
+	::selection{background:var(--wash);color:var(--blue)}
+	h1,h2,h3,h4,p,figure{margin:0}
+	h1,h2,h3{font-family:var(--serif);font-weight:600;line-height:1.42}
+	h1{font-size:clamp(32px,3vw,50px);letter-spacing:-.035em;overflow-wrap:anywhere}
+	small,kbd{font:12px var(--mono);color:var(--soft)}
+	.skip{position:absolute;z-index:12;top:-64px;background:var(--surface);padding:10px}
+	.skip:focus{top:0}
+	[id]{scroll-margin-top:calc(var(--header) + 24px)}
+	header{position:sticky;z-index:10;top:0;background:var(--paper);border-bottom:1px solid var(--line)}
+	.bar,nav,.tools,.brand,.actions,.primary,.heading,.sourceTop,.meta,figcaption,#find,.toc button,.chapter,.inventory a,.pager,.roots{display:flex;align-items:center}
+	.bar{margin:auto;max-width:1580px;padding:0 5%;height:calc(var(--header) - 1px);justify-content:space-between}
+	.brand{font:700 29px/1 Georgia,serif;letter-spacing:-1.4px;gap:9px;padding-bottom:5px}
+	.brand svg{color:var(--blue);width:37px;margin-top:5px}
+	nav{gap:clamp(22px,3.2vw,60px);height:100%;font-size:15px}
+	nav a{position:relative;align-content:center;height:100%}
+	nav [aria-current]{color:var(--blue);font-weight:600}
+	nav [aria-current]::after{content:"";position:absolute;bottom:-1px;left:0;right:0;height:3px;background:var(--blue)}
+	.tools{gap:24px}
+	.tools svg{width:21px;height:21px;stroke:currentColor;fill:none;stroke-width:1.65;vertical-align:middle}
+	#find{border:1px solid var(--line);padding:7px 10px;gap:9px;border-radius:7px;background:var(--surface);font-size:13px;color:var(--soft)}
+	#find svg{width:16px}
+	kbd{padding:3px 5px;border:1px solid var(--line);border-radius:4px;margin-left:15px;font-size:10px}
+	#find:hover{border-color:var(--blue)}
+	dialog{width:min(620px,93vw);color:inherit;background:var(--surface);border:1px solid var(--line);padding:0;border-radius:14px;margin-top:12vh;box-shadow:0 24px 80px #0002}
+	dialog::backdrop{background:#10162a55;backdrop-filter:blur(4px)}
+	dialog form{display:flex;gap:10px;padding:18px 23px;border-bottom:1px solid var(--line)}
+	dialog input{flex:1;outline:none;min-width:0;font-size:17px}
+	#matches{max-height:58vh;overflow:auto;padding:12px}
+	#matches a{display:grid;grid-template-columns:42px 1fr;padding:11px;align-items:center;border-radius:7px}
+	#matches a small{grid-row:span 2;color:var(--blue)}
+	#matches a>*{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+	#matches a span{font-size:13px;color:var(--soft)}
+	#matches>small{display:block;padding:5px 10px 10px}
+	.picked,#matches a:hover{background:var(--wash)}
+~@
+
+<< 正文与接线 >>= @
+	.layout{max-width:1680px;margin:auto;display:grid;grid-template-columns:clamp(242px,19vw,320px) minmax(0,1fr) 224px}
+	aside,.rail{position:sticky;top:var(--header);height:calc(100vh - var(--header));overflow:auto;scrollbar-width:thin;padding:32px 22px 90px}
+	aside{border-right:1px solid var(--line)}
+	aside .title{font:600 23px var(--serif);margin-bottom:16px}
+	aside .part,.rail strong{display:block;font-size:13px;font-weight:650;padding:21px 8px 8px}
+	aside a,.rail a{display:block;padding:7px 9px;border-radius:5px;line-height:1.55;overflow-wrap:anywhere;font-size:14px;color:var(--soft)}
+	aside .here,aside a:hover{color:var(--blue);background:var(--wash)}
+	.rail{padding:38px 18px 90px 0}
+	.rail a{font-size:13px;border-radius:0;padding:6px 12px;border-left:1px solid var(--line)}
+	.rail a.selected{border-color:var(--blue);color:var(--blue)}
+	.rail .h3{padding-left:20px}
+	.rail .item{font-family:var(--mono)}
+	.layout main{min-width:0;width:min(86%,830px);margin:48px auto 100px;line-height:1.98;overflow-wrap:anywhere}
+	.layout main p,.layout main ul,.layout main ol{margin:1.1em 0}
+	.layout main h1{margin:18px 0 32px}
+	.layout main h2{font-size:1.65em;margin:2em 0 .7em;letter-spacing:-.025em}
+	.layout main h3{font-size:1.23em;margin:1.8em 0 .7em}
+	.layout main h4{margin:1em 0}
+	.layout main :is(p,li) a,.pager a,.back{color:var(--blue)}
+	.layout main :is(p,li) a:hover,.pager a:hover{text-decoration:underline}
+	.meta{gap:14px;color:var(--soft);font:13px var(--mono);border-bottom:1px solid var(--line);padding-bottom:15px}
+	.meta span:first-of-type{color:var(--blue);white-space:nowrap}
+	.meta span:nth-of-type(2){flex:1}
+	.drawer{display:none}
+	.progress{height:2px;position:fixed;top:calc(var(--header) - 2px);background:var(--blue);z-index:12}
+	blockquote{font:1.05em/1.9 var(--serif);background:var(--faint);margin:1.7em 0;padding:.1em 1.3em;border-left:3px solid var(--blue)}
+	table{display:block;max-width:100%;overflow:auto;border-collapse:collapse;font-size:.9em;margin:24px 0}
+	td,th{padding:.6em 1em;border:1px solid var(--line);text-align:left}
+	th{background:var(--faint)}
+	hr{border:0;border-bottom:1px solid var(--line);margin:2em 0}
+	code,pre,.roots{font-family:var(--mono);tab-size:4}
+	:not(pre,.row)>code{font-size:.88em;padding:2px 5px;border-radius:4px;background:var(--faint)}
+	pre{font-size:14px;line-height:1.8;background:var(--code);padding:20px;overflow:auto;border-radius:8px}
+	figure{margin:28px 0;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+	figure pre{margin:0;border-radius:0}
+	figure:target,.tree li:target{outline:2px solid var(--blue);outline-offset:3px}
+	figcaption{font:14px/1.6 var(--mono);gap:13px;background:var(--surface);border-bottom:1px solid var(--line);padding:12px 16px;flex-wrap:wrap}
+	figcaption .tree,figcaption button,.home,.seq,.qid{font:12px/1.5 system-ui;color:var(--soft)}
+	.seq{color:var(--blue)}
+	.cname{font-weight:bold;margin-right:auto}
+	.inst,.home,.qid,figcaption .tree{color:var(--blue)}
+	.miss{color:#d44b32;text-decoration:line-through}
+	pre.short{max-height:490px;overflow-y:hidden}
+	pre.traced{background:linear-gradient(var(--wash),var(--wash)) 0 calc(var(--row) * 1lh)/100% 1lh no-repeat content-box,var(--code);box-shadow:inset 3px 0 var(--blue)}
+	.more{display:block;width:100%;background:var(--surface);color:var(--blue);border-top:1px solid var(--line);padding:12px}
+	.wire pre{border-left:3px solid var(--blue);background:var(--wash)}
+	.comment{color:#648067}.keyword,.preproc,.type{color:#7351b3}.string,.number{color:#a04625}.function{color:var(--blue)}
+	[data-theme=dark] .comment{color:#94ba99}
+	[data-theme=dark] :is(.keyword,.preproc,.type){color:#c1aafe}
+	[data-theme=dark] :is(.string,.number){color:#f7af8f}
+	.math-block{text-align:center;overflow:auto;padding:1em}
+	main svg{max-width:100%;height:auto}
+	.pager{border-top:1px solid var(--line);margin-top:64px;padding-top:24px;font-size:15px;gap:18px}
+~@
+
+## 像翻开扉页那样
+
+左边三张纸上各有一个定义，线从定义出发，在右边汇成两份东西。图上的两条路对应本书实际走过的两个过程。
+
+<< 卷首 >>= @
+	[data-view=home] main{max-width:1320px;margin:auto;padding:0 4.6% 120px}
+	.cover{display:grid;grid-template-columns:49% 51%;align-items:center;padding:48px 0;border-bottom:1px solid var(--ink)}
+	.eyebrow{display:flex;align-items:center;gap:13px;font:600 12px var(--mono);letter-spacing:2px;color:var(--blue)}
+	.eyebrow:before{content:"";width:32px;height:2px;background:currentColor}
+	.preface{padding:20px 0}
+	.cover h1{font:normal clamp(72px,8.9vw,136px)/1.08 var(--serif);letter-spacing:-.07em;margin:18px 0 22px -.035em}
+	.cover h1:after{content:".";color:var(--blue)}
+	.cover h1.long{font-size:clamp(34px,4.5vw,72px);line-height:1.3;letter-spacing:-.03em}
+	.cover p{max-width:26em;line-height:1.95;font:18px/1.95 var(--serif);color:var(--soft);padding-right:16px}
+	.actions{gap:32px;margin-top:34px;font-size:15px;font-weight:550}
+	.primary{background:var(--blue);color:var(--paper);gap:30px;padding:12px 21px;border-radius:6px}
+	.primary:hover{color:var(--surface);filter:brightness(1.13)}
+	.primary span{font:22px/1 var(--mono)}
+	.plate svg{display:block;width:100%}
+	.catalog{display:grid;grid-template-columns:minmax(0,1fr) 26%;gap:9%;padding-top:42px}
+	.heading,.inventory a,.pager{justify-content:space-between}
+	.catalog h2{font-size:30px}
+	.heading{padding-bottom:23px;border-bottom:1px solid var(--line)}
+	.heading button{font-size:13px;color:var(--soft)}
+	.toc h3{font:600 19px/1.5 system-ui;padding:23px 0 12px}
+	.toc button{width:100%;text-align:left}
+	.toc button:after{content:"−";margin-left:auto;color:var(--soft);font:18px var(--mono)}
+	.toc button[aria-expanded=false]:after{content:"+"}
+	.toc button[aria-expanded=false]{border-bottom:1px solid var(--line);padding-bottom:16px}
+	.toc small{display:inline-block;width:56px;font-size:13px}
+	.toc h3 small{color:var(--blue)}
+	.chapter{padding:12px 0 12px 56px;border-bottom:1px solid var(--line);font-size:16px;gap:6px}
+	.chapter small{width:32px}
+	.chapter i{margin-left:auto;opacity:.5;font:17px var(--mono)}
+	.chapter:hover{background:var(--faint)}
+	.inventory{position:sticky;top:105px;align-self:start;border-top:2px solid var(--ink);padding-top:20px}
+	.inventory h2{font-size:21px;margin-bottom:15px}
+	.inventory a{padding:14px 0;font:26px var(--mono);border-bottom:1px solid var(--line)}
+	.inventory span,.inventory .jump{font:15px system-ui}
+	.inventory .jump{color:var(--blue);margin-top:14px;border:0}
+	.inventory .jump span{font-size:20px}
+~@
+
+file<svg> cover @
+	<< 卷首插画 >>
+~@
+
+<< 卷首插画 >>= @
+	<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 620 392" fill="none" aria-label="散落在三页手稿里的片段，按两种次序织成一页书与一份程序" role="img">
+	<defs>
+	 <pattern id="dots" width="16" height="16" patternUnits="userSpaceOnUse">
+	  <circle cx="1" cy="1" r=".85" fill="currentColor" opacity=".24"/>
+	 </pattern>
+	 <g id="leaf" stroke-linejoin="round">
+	  <path d="M0 0h143v101H0z" fill="var(--paper)" stroke="currentColor" stroke-width="1.2"/>
+	  <path d="M0 10H143M12 10v91" stroke="currentColor" opacity=".4"/>
+	  <circle cx="6" cy="5" r="1.75" fill="currentColor"/>
+	  <path d="M24 24h50m-50 8h104m-104 7h84m-84 35h97m-97 7h88m-88 7h54" stroke="currentColor" stroke-width="2"/>
+	  <path d="M22 49h121v16H22z" fill="var(--blue)" opacity=".13"/>
+	  <path d="M22 49h121M22 65h121" stroke="var(--blue)"/>
+	  <path d="m34 54-4 3 4 3m4-6-4 3 4 3m36-6 4 3-4 3m4-6 4 3-4 3M44 57h23" stroke="var(--blue)" stroke-width="1.7"/>
+	 </g>
+	 <g id="cross" stroke="currentColor"><path d="M-5 0H5M0-5V5"/></g>
+	</defs>
+	<path fill="url(#dots)" d="M0 0h620v392H0z"/>
+	<g opacity=".5"><use href="#cross" x="17" y="17"/><use href="#cross" x="593" y="17"/><use href="#cross" x="17" y="369"/><use href="#cross" x="593" y="369"/></g>
+	<g stroke="currentColor" stroke-dasharray="3 5" opacity=".55">
+	 <path d="M40 60V305l143 68V120M100 29v249M40 60l60-31 147 66v230l-64 48M399 60v230l148 74V136M400 60l68-32 146 72v230l-67 34"/>
+	</g>
+	<g transform="matrix(1 .46 -.63 .33 104 239)"><use href="#leaf"/></g>
+	<g transform="matrix(1 .46 -.63 .33 104 140)"><use href="#leaf"/></g>
+	<g transform="matrix(1 .46 -.63 .33 104 41)"><use href="#leaf"/></g>
+	<g transform="matrix(1 .46 -.63 .33 461 207)"><use href="#leaf" y="14"/><use href="#leaf" y="7"/><use href="#leaf"/></g>
+	<g transform="matrix(1 .46 -.63 .33 461 61)"><use href="#leaf" y="14"/><use href="#leaf" y="7"/><use href="#leaf"/></g>
+	<g stroke="var(--blue)" stroke-width="1.4">
+	 <path d="M207 128.0C282 150 319 43 439 93.0"/>
+	 <path d="M208 127.5C289 154 325 46 440 92.5"/>
+	 <path d="M209 127.0C296 158 331 49 441 92.0"/>
+	 <path d="M210 126.5C303 162 337 52 442 91.5"/>
+	 <path d="M211 126.0C310 166 343 55 443 91.0"/>
+	 <path d="M212 125.5C317 170 349 58 444 90.5"/>
+	 <path d="M213 125.0C324 174 355 61 445 90.0"/>
+	 <path d="M214 124.5C331 178 361 64 446 89.5"/>
+	 <path d="M215 124.0C338 182 367 67 447 89.0"/>
+	 <path d="M207 326.0C282 348 319 189 439 239.0"/>
+	 <path d="M208 325.5C289 352 325 192 440 238.5"/>
+	 <path d="M209 325.0C296 356 331 195 441 238.0"/>
+	 <path d="M210 324.5C303 360 337 198 442 237.5"/>
+	 <path d="M211 324.0C310 364 343 201 443 237.0"/>
+	 <path d="M212 323.5C317 368 349 204 444 236.5"/>
+	 <path d="M213 323.0C324 372 355 207 445 236.0"/>
+	 <path d="M214 322.5C331 376 361 210 446 235.5"/>
+	 <path d="M215 322.0C338 380 367 213 447 235.0"/>
+	 <path d="M207 227.0C282 249 319 43 439 93.0"/>
+	 <path d="M208 226.5C289 253 325 46 440 92.5"/>
+	 <path d="M209 226.0C296 257 331 49 441 92.0"/>
+	 <path d="M210 225.5C303 261 337 52 442 91.5"/>
+	 <path d="M211 225.0C310 265 343 55 443 91.0"/>
+	 <path d="M212 224.5C317 269 349 58 444 90.5"/>
+	 <path d="M213 224.0C324 273 355 61 445 90.0"/>
+	 <path d="M214 223.5C331 277 361 64 446 89.5"/>
+	 <path d="M215 223.0C338 281 367 67 447 89.0"/>
+	 <path d="M207 128.0C282 150 319 189 439 239.0"/>
+	 <path d="M208 127.5C289 154 325 192 440 238.5"/>
+	 <path d="M209 127.0C296 158 331 195 441 238.0"/>
+	 <path d="M210 126.5C303 162 337 198 442 237.5"/>
+	 <path d="M211 126.0C310 166 343 201 443 237.0"/>
+	 <path d="M212 125.5C317 170 349 204 444 236.5"/>
+	 <path d="M213 125.0C324 174 355 207 445 236.0"/>
+	 <path d="M214 124.5C331 178 361 210 446 235.5"/>
+	 <path d="M215 124.0C338 182 367 213 447 235.0"/>
+	 <path d="M207 326.0C282 348 319 43 439 93.0"/>
+	 <path d="M208 325.5C289 352 325 46 440 92.5"/>
+	 <path d="M209 325.0C296 356 331 49 441 92.0"/>
+	 <path d="M210 324.5C303 360 337 52 442 91.5"/>
+	 <path d="M211 324.0C310 364 343 55 443 91.0"/>
+	 <path d="M212 323.5C317 368 349 58 444 90.5"/>
+	 <path d="M213 323.0C324 372 355 61 445 90.0"/>
+	 <path d="M214 322.5C331 376 361 64 446 89.5"/>
+	 <path d="M215 322.0C338 380 367 67 447 89.0"/>
+	 <path d="M207 227.0C282 249 319 189 439 239.0"/>
+	 <path d="M208 226.5C289 253 325 192 440 238.5"/>
+	 <path d="M209 226.0C296 257 331 195 441 238.0"/>
+	 <path d="M210 225.5C303 261 337 198 442 237.5"/>
+	 <path d="M211 225.0C310 265 343 201 443 237.0"/>
+	 <path d="M212 224.5C317 269 349 204 444 236.5"/>
+	 <path d="M213 224.0C324 273 355 207 445 236.0"/>
+	 <path d="M214 223.5C331 277 361 210 446 235.5"/>
+	 <path d="M215 223.0C338 281 367 213 447 235.0"/>
+	</g>
+	<g fill="var(--blue)" stroke="var(--paper)" stroke-width="2">
+	 <circle cx="211" cy="126" r="5"/><circle cx="211" cy="225" r="5"/><circle cx="211" cy="324" r="5"/>
+	 <circle cx="443" cy="91" r="5"/><circle cx="443" cy="237" r="5"/>
+	</g>
+	<g fill="currentColor" font-family="ui-monospace,monospace" font-size="12" letter-spacing="1.8">
+	 <text x="43" y="24">.NW</text><text x="491" y="27">WEAVE</text><text x="487" y="369">TANGLE</text>
+	</g></svg>
+~@
+
+## 让位
+
+源码里的缩进承载信息。屏幕装不下时，保留每行的宽度，把横向滚动限制在清单内部。引用图在窄屏下改用有标题的分组，读者不必追着一条线来回拖动。
+
+<< 浏览器 >>= @
+	[data-view=tree] main{max-width:1390px;padding:48px 5% 96px;margin:auto}
+	[data-view=tree] h2{margin-top:38px}
+	.lead{color:var(--soft);margin:14px 0 22px}
+	.trees{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6%}
+	.trees h2{border-top:2px solid;padding-top:18px}
+	.treeTools{display:flex;align-items:center;gap:18px;flex-wrap:wrap;color:var(--blue);font-size:14px}
+	.treeTools input{border:1px solid var(--line);border-radius:6px;background:var(--surface);padding:9px 14px;width:min(380px,100%);color:var(--ink)}
+	@media(max-width:890px){.trees{display:block}}
+	ul.tree{list-style:none;padding:0}
+	.tree ul{margin-left:14px;padding-left:16px;border-left:1px solid var(--line)}
+	.tree li{padding:5px 0;overflow-wrap:anywhere}
+	.tree summary{cursor:pointer;font-weight:600}
+	.tree .home,.qid{margin-left:14px}
+	.browser{display:grid;grid-template-columns:285px minmax(0,1fr);max-width:1650px;margin:auto}
+	.browser aside{padding-top:0}
+	.browser .filter{position:sticky;top:0;background:var(--paper);padding-top:1px;z-index:1}
+	.browser aside input{width:100%;background:var(--surface);padding:12px;border:1px solid var(--line);border-radius:6px;margin-bottom:12px}
+	.browser aside h2{margin:30px 0 22px;font-size:21px}
+	.browser aside a{font:14px/1.55 var(--mono)}
+	.pane{min-width:0;padding:42px 5% 90px}
+	.pane h1{font-size:34px}
+	.sourceTop{gap:18px;flex-wrap:wrap}
+	.sourceTop button{margin-left:auto;color:var(--blue);font-size:14px}
+	.roots{flex-wrap:wrap;gap:6px;margin:22px 0}
+	.roots a{border:1px solid var(--line);padding:5px 9px;border-radius:5px;font-size:13px;overflow-wrap:anywhere}
+	.listing{overflow:auto;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px 0}
+	.row{display:grid;grid-template-columns:58px 192px auto;align-items:center;font:14px/2 var(--mono);min-width:max-content}
+	.row:hover,.row.lit{background:var(--wash)}
+	.row code{white-space:pre;padding:0 22px;border-left:1px solid var(--line)}
+	.row .origin,.num{color:var(--soft);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+	.row .origin:hover,.num:hover{color:var(--blue)}
+	.num{padding-right:16px;text-align:right}
+	.board{display:flex;justify-content:space-between;align-items:center;gap:7%;position:relative;background:radial-gradient(var(--line) 1px,transparent 1px) 0 0/16px 16px;border:1px solid var(--line);padding:76px 3% 42px;margin:32px 0 18px;border-radius:12px;min-height:320px}
+	.board>div{display:grid;width:28%;gap:14px;text-align:center;overflow-wrap:anywhere}
+	.board>div>small{position:absolute;top:22px;justify-self:center;background:var(--paper);padding:3px 9px}
+	.board a,.board>div>span{position:relative;border-radius:7px;background:var(--surface);padding:14px 10px;font:14px/1.65 var(--mono);border:1px solid var(--line)}
+	.board .focus a{background:var(--blue);color:var(--paper);border-color:var(--blue)}
+	.board a:hover{border-color:var(--blue);box-shadow:0 4px 12px #14275318}
+	.board .file{background:var(--wash)}
+	.board a small{margin-left:5px}
+	.board svg{position:absolute;inset:0;pointer-events:none;height:100%;width:100%}
+~@
+
+<< 窄屏与纸张 >>= @
+	@media(max-width:1150px){
+	 .layout{grid-template-columns:254px minmax(0,1fr)}.rail{display:none}
+	 .catalog{gap:6%}.bar{padding:0 3%}
+	 .row{grid-template-columns:52px 138px auto}
+	}
+	@media(max-width:890px){
+	 .cover{grid-template-columns:55% 45%}.preface p{font-size:16px}.actions{gap:16px}
+	 #find span,kbd{display:none}.tools{gap:14px}#find{padding:4px;border:0;background:none}
+	 #find svg{width:20px}.layout{display:block}.layout main{width:90%;margin:32px auto 80px}
+	 .layout aside{display:none;position:fixed;background:var(--paper);width:min(330px,90vw);z-index:6;box-shadow:8px 10px 30px #0002}
+	 .layout aside.open,.drawer{display:block}
+	 .browser{display:block}.browser aside{position:relative;top:0;height:170px;border-bottom:1px solid var(--line);padding:0 5% 16px}
+	 .browser .filter{position:static}.browser aside h2{font-size:17px;margin:14px 0}.browser aside input{padding:7px}
+	 .browser aside a{display:inline-block;margin-right:4px;padding:5px 8px}
+	}
+	@media(max-width:690px){
+	 :root{--header:104px}
+	 .bar{height:103px;display:grid;grid-template-columns:1fr auto;grid-template-rows:58px 45px;padding:0 5%}
+	 .brand{font-size:25px}.brand svg{width:31px}nav{grid-area:2/1/3/3;justify-content:space-between;font-size:14px}
+	 .cover{display:flex;flex-direction:column;padding:32px 0 20px;align-items:stretch}
+	 .cover h1{font-size:clamp(54px,17vw,86px);margin:14px 0}
+	 .preface{padding:0}.actions{margin:22px 0;gap:25px}.primary{padding:11px 17px;gap:18px}
+	 .plate{width:min(100%,420px);margin:auto}.eyebrow{font-size:10px}
+	 .catalog{display:block;padding-top:24px}.catalog h2{font-size:25px}
+	 .inventory{margin:50px 0 0;position:static}.toc h3{font-size:17px}.toc small{width:38px}.chapter{padding-left:38px;font-size:15px}.chapter small{width:25px}
+	 .meta{gap:9px;font-size:11px}.layout main h1{font-size:30px}.layout main h2{font-size:1.4em}
+	 figcaption{gap:8px}.cname{width:85%}pre{font-size:13px;padding:13px}.pager{align-items:flex-start;flex-direction:column}
+	 .board{display:grid;padding:20px;gap:16px}.board>div{width:100%;gap:6px}.board>div>small{position:static}
+	 .board svg{display:none}.pane h1{font-size:25px}.row{grid-template-columns:42px 110px auto}
+	 .row code{padding:0 12px}.row{font-size:12px}.row .origin,.num{font-size:11px}
+	}
+	@media print{
+	 header,aside,.rail,.progress,.meta,figcaption button,.more,.actions,.pager,.inventory,#compact{display:none!important}
+	 .layout,.browser,.catalog{display:block}.layout main{width:100%;margin:0}figure,pre,pre.short,[hidden]{display:block!important;overflow:visible;max-height:none;white-space:pre-wrap;break-inside:auto}
+	}
+	.trace{background:var(--wash);padding:8px 18px;font:13px var(--mono);color:var(--blue)}
+~@
+
+## 带走这几张纸
+
+生成的样式、脚本和插图在编译前装进头文件。这样在别处运行 `nw weave` 时，不必去查安装目录。修改主题也要重新构建二进制，这是单文件分发的代价。
+
+file<py> embed @
+	<< 打包静态资源 >>
+~@
+
+<< 打包静态资源 >>= @
+	from pathlib import Path
+
+	# The executable must work outside its own build tree.
+	root = Path(__file__).parent
+	with (root / 'build/reader.hpp').open('w', encoding='utf-8') as header:
+	    for key, file in [('STYLE', 'reader.css'), ('SCRIPT', 'reader.js'), ('COVER', 'cover.svg')]:
+	        data = (root / 'reader' / file).read_text(encoding='utf-8')
+	        assert ')WEAVE"' not in data
+	        header.write(f'constexpr char {key}[] = R"WEAVE({data})WEAVE";\n')
+~@

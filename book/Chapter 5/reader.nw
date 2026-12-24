@@ -1,0 +1,489 @@
+# 从第二次调用读回去
+
+在「源码」中选择 `examples/fragment.c`，找到第二次调用 `print_rule` 的那一行。左侧两个号码中，一个让同事能精确找到你正在看的那次调用，另一个把人送回原稿。删掉第一次调用后，前一个号码会变，定义却可以纹丝不动。
+
+## 共同的底稿
+
+给新阅读器划一块地方。这里追加目录，下一篇再填写其中的样式和图形。它们会同其他产物一样出现在这本书自己的文件树里。
+
+dir top += dir reader;
+dir top += file<py> embed;
+
+dir reader @
+	file<js> reader;
+	file<css> reader;
+	file<svg> cover;
+~@
+
+file<js> reader @
+	<< 公共入口 >>
+	<< 检索 >>
+	<< 目录交互 >>
+	<< 读者的坐标 >>
+	<< 按行溯源 >>
+	<< 一层邻居 >>
+~@
+
+<< 公共入口 >>= @
+	(() => {
+	'use strict'
+	const $ = (s, root = document) => root.querySelector(s)
+	const all = (s, root = document) => [...root.querySelectorAll(s)]
+	const view = document.body.dataset.view
+	const main = $('main')
+	const pages = library.pages.map(([title, url, path, text]) => ({title, url, path, text}))
+	const chunks = library.chunks.map(([name, url, path, line, refs, text, todo, numbers], id) =>
+	  ({id, name, url, path, line, refs, text, todo, numbers, parents: [], files: []}))
+	const files = library.files.map(([name, roots, lines], id) => ({id, name, roots, lines}))
+	const number = i => String(i + 1).padStart(2, '0')
+	const graph = id => 'graph.html#q-' + id
+	const source = (file, line) => 'source.html#f-' + file.id + (line ? '-L' + line : '')
+	const active = pages.find(p => location.pathname.endsWith('/' + p.url))
+	const key = 'nw.read.' + location.href.split(/[#?]/)[0].split('/').slice(0,-1).join('/')
+	function element(tag, text, cls) {
+	  const node = document.createElement(tag)
+	  if (text != null) node.textContent = text
+	  if (cls) node.className = cls
+	  return node
+	}
+	function link(text, url, cls) {
+	  const a = element('a', text, cls)
+	  a.href = url
+	  return a
+	}
+	function button(text, handler, cls) {
+	  const b = element('button', text, cls)
+	  b.onclick = handler
+	  return b
+	}
+	function pref(name, value) {
+	  try {
+	    if (value === undefined) return localStorage.getItem(name)
+	    localStorage.setItem(name, value)
+	  } catch {}
+	}
+	function theme() {
+	  const root = document.documentElement
+	  root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark'
+	  pref('nw-theme', root.dataset.theme)
+	}
+	$('#theme').onclick = theme
+	$('nav [data-tab="' + view + '"]').setAttribute('aria-current', 'page')
+	if (active) pref(key, active.url)
+	const last = pages.find(p => p.url === pref(key))
+	if (pages.length) $('[data-tab=read]').href = (last || pages[0]).url
+	for (const c of chunks) for (const i of c.refs) {
+	  if (typeof i === 'number') chunks[i].parents.push(c)
+	}
+	for (const f of files) {
+	  const pending = f.roots.slice(), seen = new Set()
+	  while (pending.length) {
+	    const id = pending.pop()
+	    if (typeof id !== 'number' || seen.has(id)) continue
+	    seen.add(id)
+	    chunks[id].files.push(f)
+	    if (!chunks[id].todo) for (const ref of chunks[id].refs) pending.push(ref)
+	  }
+	}
+	async function copy(b, text) {
+	  const saved = b.textContent
+	  try {
+	    await navigator.clipboard.writeText(text)
+	    b.textContent = '已复制'
+	  } catch {
+	    const area = element('textarea')
+	    area.value = text
+	    document.body.append(area)
+	    area.select()
+	    b.textContent = document.execCommand('copy') ? '已复制' : '请手动复制'
+	    area.remove()
+	    b.focus()
+	  }
+	  setTimeout(() => b.textContent = saved, 1500)
+	}
+~@
+
+## 两个方向的链接
+
+文件视图沿着产物顺序，逐行列出定义。引用图只画选中块左右的一层。读者在一个大项目里点开公共工具时，首先要辨认的是哪些直接使用者依赖它。把所有祖先都摊开，很快就只剩一团线了。
+
+<< 按行溯源 >>= @
+	function browser(label, items, url, choose, draw) {
+	  main.className = 'browser'
+	  const side = element('aside'), pane = element('section', null, 'pane')
+	  const filter = element('input')
+	  filter.type = 'search'
+	  filter.placeholder = '筛选' + label
+	  filter.setAttribute('aria-label', filter.placeholder)
+	  const toolbar = element('div',null,'filter')
+	  toolbar.append(element('h2',label + ' · ' + items.length), filter)
+	  side.append(toolbar)
+	  main.replaceChildren(side, pane)
+	  if (!items.length) {
+	    pane.append(element('h1','这里还没有' + label), link('返回目录','index.html'))
+	    return
+	  }
+	  const links = items.map(item => {
+	    const a = link(item.name, url(item))
+	    side.append(a)
+	    return a
+	  })
+	  filter.oninput = () => links.forEach(a => a.hidden = !a.textContent.toLowerCase().includes(filter.value.toLowerCase()))
+	  function render() {
+	    const [i, line] = choose()
+	    const selected = items[i] || items[0]
+	    links.forEach((a,j) => a.classList.toggle('here',j === selected.id))
+	    if (innerWidth > 890) side.scrollTop = Math.max(0,links[selected.id].offsetTop - side.clientHeight * .45)
+	    pane.replaceChildren()
+	    scrollTo(0,0)
+	    draw(pane,selected,line)
+	  }
+	  addEventListener('hashchange',render)
+	  render()
+	}
+
+	function codeView(pane,f,line) {
+	  const top = element('div',null,'sourceTop')
+	  top.append(element('h1',f.name))
+	  pane.append(top)
+	  if (!Array.isArray(f.lines)) {
+	    pane.append(element('p',f.lines,'miss'))
+	    return
+	  }
+	  const text = () => f.lines.map(l => l[2] + '\n').join('')
+	  top.append(element('small', f.lines.length + ' 行'), button('复制文件',e => copy(e.currentTarget,text())))
+	  const roots = element('div',null,'roots')
+	  for (const i of new Set(f.roots)) if (chunks[i]) roots.append(link(chunks[i].name,graph(i)))
+	  pane.append(roots)
+	  const code = element('div', null, 'listing')
+	  code.tabIndex = 0
+	  for (const [i, [id,no,body]] of f.lines.entries()) {
+	    const row = element('div',null,'row')
+	    row.id = 'L' + (i+1)
+	    const anchor = link(i+1,source(f,i+1),'num')
+	    const origin = no ? link(chunks[id].name + ' · ' + no,chunks[id].url + '~' + no,'origin') : element('span')
+	    if (no) origin.title = chunks[id].path + ':' + no + ' · 回到定义'
+	    row.append(anchor,origin,element('code',body))
+	    code.append(row)
+	  }
+	  pane.append(code)
+	  const hit = document.getElementById('L'+line)
+	  if (hit) {
+	    hit.classList.add('lit')
+	    hit.scrollIntoView({block:'center'})
+	  }
+	}
+~@
+
+<< 一层邻居 >>= @
+	function relations(pane,c) {
+	  pane.append(element('div','REFERENCE GRAPH','eyebrow'),element('h1',c.name))
+	  const board = element('div',null,'board')
+	  const column = (title,cls) => {
+	    const el = element('div',null,cls)
+	    el.append(element('small',title))
+	    board.append(el)
+	    return el
+	  }
+	  const left = column('引用它的块与文件','inputs')
+	  const center = column('当前定义','focus')
+	  const right = column('它引用的块','outputs')
+	  const node = item => {
+	    const a = link(item.name,graph(item.id))
+	    if (item.todo) a.append(element('small','TODO'))
+	    return a
+	  }
+	  for (const p of new Set(c.parents)) left.append(node(p))
+	  for (const f of c.files) if (f.roots.includes(c.id)) left.append(link(f.name,source(f),'file'))
+	  center.append(link(c.name,c.url))
+	  for (const i of new Set(c.refs)) right.append(typeof i === 'number' ? node(chunks[i]) : element('span',i,'miss'))
+	  for (const col of [left,right]) if (col.children.length === 1) col.append(element('span','无直接引用'))
+	  const paths = element('div',null,'roots')
+	  for (const f of c.files) paths.append(link(f.name + ' ↗',source(f)))
+	  const pre = element('pre',null,'code')
+	  pre.append(element('code',c.text))
+	  pane.append(board,paths,link('阅读原文 →',c.url,'back'),pre)
+	  const svg = document.createElementNS('http://www.w3.org/2000/svg','svg')
+	  board.prepend(svg)
+	  function connect() {
+	    svg.replaceChildren()
+	    const bounds = svg.getBoundingClientRect()
+	    if (!bounds.width) return
+	    function point(el, rightSide) {
+	      const r = el.getBoundingClientRect()
+	      return [r[rightSide ? 'right' : 'left'] - bounds.left, r.top + r.height / 2 - bounds.top]
+	    }
+	    for (const col of [left,right]) for (const a of all('a',col)) {
+	      const [x,y] = point(a,col === left)
+	      const [u,v] = point($('a',center),col === right)
+	      const path = document.createElementNS(svg.namespaceURI,'path')
+	      const mid = (x + u) / 2
+	      path.setAttribute('d','M'+x+' '+y+'C'+mid+' '+y+' '+mid+' '+v+' '+u+' '+v)
+	      path.setAttribute('stroke','var(--blue)')
+	      path.setAttribute('fill','none')
+	      svg.append(path)
+	    }
+	  }
+	  const observer = new ResizeObserver(connect)
+	  observer.observe(board)
+	  addEventListener('hashchange',() => observer.disconnect(),{once:true})
+	  connect()
+	}
+
+	setupSearch()
+	if (view === 'read') reading()
+	if (view === 'home') cover()
+	if (view === 'source') browser('产物文件',files,f => source(f),() => {
+	  const m = /^#f-(\d+)(?:-L(\d+))?$/.exec(location.hash)
+	  const entry = files.find(f => /(^|\/)main\.[\w+]+$/i.test(f.name)) ||
+	    files.find(f => Array.isArray(f.lines) && f.lines.some(l => /\bmain\s*\(/.test(l[2]))) ||
+	    files.find(f => f.lines.length)
+	  return [m ? Number(m[1]) : entry?.id, Number(m?.[2])]
+	},codeView)
+	if (view === 'graph') browser('代码块',chunks,c => graph(c.id),() => {
+	  const id = /^#q-(\d+)$/.exec(location.hash)
+	  const related = chunks.find(c => c.files.length && c.refs.length >= 3 && c.refs.length <= 6) ||
+	    chunks.find(c => c.parents.length && c.refs.length) || chunks.find(c => c.refs.length)
+	  return [id ? Number(id[1]) : related?.id]
+	},relations)
+	<< 索引上的两个问题 >>
+	})()
+~@
+
+两棵树可以查同一个词。搜完整的块名时，树叶往往只写了短名，必须用它的编号找回原名。搜路径时同样如此，文件旁边只印了最后一段。
+
+<< 索引上的两个问题 >>= @
+	if (view === 'tree') {
+	  for (const row of all('li[id^=q-]')) $('.qid',row)?.replaceWith(link('引用 ↗',graph(row.id.slice(2)),'qid'))
+	  for (const label of all('.file')) {
+	    const f = files.find(f => f.name === label.dataset.path)
+	    if (f) label.after(link('源码 ↗',source(f),'qid'))
+	  }
+	  const tools = element('div',null,'treeTools')
+	  const filter = element('input')
+	  filter.type = 'search'
+	  filter.placeholder = '筛选块、命名空间或路径'
+	  filter.setAttribute('aria-label', filter.placeholder)
+	  const toggle = open => all('details',main).forEach(d => d.open = open)
+	  tools.append(filter, button('全部展开',() => toggle(true)),button('全部收起',() => toggle(false)))
+	  $('.lead').after(tools)
+	  filter.oninput = () => {
+	    const q = filter.value.trim().toLowerCase()
+	    for (const li of all('li',main).reverse()) {
+	      const head = $(':scope > details > summary',li) || li
+	      const full = li.id ? chunks[Number(li.id.slice(2))]?.name : $('.file',head)?.dataset.path
+	      const match = (head.textContent + ' ' + (full || '')).toLowerCase().includes(q)
+	      li.hidden = !match && !li.querySelector('li:not([hidden])')
+	      if (match) for (const child of all('li',li)) child.hidden = false
+	    }
+	    toggle(true)
+	  }
+	}
+~@
+
+## 在全书中找一个词
+
+按 Ctrl K，输入 `dedent`。名字直接命中的条目排在包含这个词的正文之前。结果保留篇路径与上下文，回车打开当前一项。在本机直接打开文件时，浏览器可能禁止跨文件请求，因此数据随普通脚本载入。
+
+<< 检索 >>= @
+	function setupSearch() {
+	  const modal = $('#search'), input = $('input', modal), list = $('#matches')
+	  const entries = [
+	    ...pages.map(p => ['篇', p.title, p.url, p.text, p.path]),
+	    ...chunks.map(c => ['块', c.name, c.url, c.text, c.path + ':' + c.line]),
+	    ...files.map(f => ['文件', f.name, source(f), '', 'tangle'])
+	  ]
+	  let selected
+	  function results() {
+	    const q = input.value.trim().toLowerCase()
+	    selected = 0
+	    list.replaceChildren()
+	    const hits = []
+	    for (const [type, title, url, text, path] of entries) {
+	      const pos = title.toLowerCase().indexOf(q)
+	      const at = pos >= 0 ? -1 : text.toLowerCase().indexOf(q)
+	      if (pos < 0 && at < 0) continue
+	      const hint = at < 0 ? path : text.slice(Math.max(0, at - 25), at + q.length + 42)
+	      hits.push({type, title, url, hint, score: pos < 0 ? 3 : pos ? 2 : title.length === q.length ? 0 : 1})
+	    }
+	    list.append(element('small', q ? hits.length + ' 条结果，按 ↑ ↓ 选择' : '浏览全书 · 输入关键词筛选'))
+	    for (const h of hits.sort((a,b) => a.score - b.score)) {
+	      const a = link('', h.url)
+	      a.append(element('small', h.type), element('strong', h.title), element('span', h.hint))
+	      a.onclick = () => modal.close()
+	      list.append(a)
+	    }
+	    list.scrollTop = 0
+	    $('a', list)?.classList.add('picked')
+	  }
+	  function open() {
+	    modal.showModal()
+	    input.focus()
+	    input.select()
+	    results()
+	  }
+	  $('#find').onclick = open
+	  $('#close').onclick = () => modal.close()
+	  modal.onclick = e => { if (e.target === modal) modal.close() }
+	  input.oninput = results
+	  $('form', modal).onsubmit = e => {
+	    e.preventDefault()
+	    $('.picked', list)?.click()
+	  }
+	  input.onkeydown = e => {
+	    if (!['ArrowDown','ArrowUp'].includes(e.key)) return
+	    e.preventDefault()
+	    const rows = all('a', list)
+	    if (!rows.length) return
+	    rows[selected].classList.remove('picked')
+	    selected = (rows.length + selected + (e.key === 'ArrowDown' ? 1 : -1)) % rows.length
+	    rows[selected].classList.add('picked')
+	    rows[selected].scrollIntoView({block:'nearest'})
+	  }
+	  document.addEventListener('keydown', e => {
+	    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+	      e.preventDefault()
+	      open()
+	    }
+	  })
+	}
+~@
+
+## 长篇里的路标
+
+书签指向最近打开的一篇，字号和配色同样由当前浏览器记住。不能使用本地存储的浏览器仍能翻页。长块默认只露出开头，来自产物的定位会主动打开它。
+
+<< 读者的坐标 >>= @
+	function reading() {
+	  const rail = $('.rail')
+	  const side = $('aside')
+	  const here = $('.here', side)
+	  if (here) side.scrollTop = here.offsetTop - side.clientHeight * .33
+	  const meta = element('div', null, 'meta')
+	  meta.append(button('☰ 目录', () => side.classList.toggle('open'), 'drawer'),
+	    element('span', number(pages.indexOf(active)) + ' / ' + pages.length),
+	    element('span', active?.path))
+	  let size = Number(pref('nw-font')) || 17
+	  function resize(delta) {
+	    size = Math.max(15, Math.min(23, size + delta))
+	    main.style.fontSize = size + 'px'
+	    pref('nw-font', size)
+	  }
+	  resize(0)
+	  meta.append(button('A−', () => resize(-1)), button('A+', () => resize(1)))
+	  main.prepend(meta)
+	  if (!$('h1',main)) meta.after(element('h1',active?.title))
+	  document.addEventListener('click', e => {
+	    if (!side.contains(e.target) && !e.target.closest('.drawer')) side.classList.remove('open')
+	  })
+	  document.addEventListener('keydown', e => { if (e.key === 'Escape') side.classList.remove('open') })
+	  const headings = all('h2,h3', main)
+	  if (headings.length) rail.append(element('strong', '本篇目录'))
+	  const pointers = headings.map((h,i) => {
+	    h.id ||= 's-' + i
+	    const a = link(h.textContent, '#' + h.id, h.localName)
+	    rail.append(a)
+	    return a
+	  })
+	  const figures = all('.chunk',main)
+	  if (figures.length) rail.append(element('strong', '代码块 · ' + figures.length))
+	  for (const fig of figures) {
+	    const c = chunks[fig.dataset.chunk]
+	    const head = $('figcaption', fig)
+	    const entry = link(c.name, '#' + fig.id, 'item')
+	    rail.append(entry)
+	    $('.tree',head).href = graph(c.id)
+	    for (const old of all('.home',head)) {
+	      const f = files.find(f => f.name === old.textContent)
+	      if (!f) continue
+	      const i = Array.isArray(f.lines) ? f.lines.findIndex(l => l[0] === c.id) + 1 : 0
+	      old.replaceWith(link(f.name, source(f,i), 'home'))
+	    }
+	    const pre = $('pre',fig)
+	    const b = button('收起', () => {
+	      pre.hidden = !pre.hidden
+	      if ($(".more",fig)) $(".more",fig).hidden = pre.hidden
+	      b.textContent = pre.hidden ? '展开' : '收起'
+	    })
+	    head.append(button('复制', e => copy(e.currentTarget,c.text)), b)
+	    if (pre.scrollHeight > 580) {
+	      const more = button('展开全部 · ' + c.text.trimEnd().split('\n').length + ' 行', () => {
+	        pre.classList.remove('short')
+	        more.remove()
+	      }, 'more')
+	      pre.classList.add('short')
+	      pre.after(more)
+	    }
+	  }
+	  function progress() {
+	    const len = document.documentElement.scrollHeight - innerHeight
+	    $('.progress').style.width = (len ? scrollY / len * 100 : 100) + '%'
+	    const i = headings.filter(h => h.getBoundingClientRect().top < 145).length - 1
+	    pointers.forEach((p,j) => p.classList.toggle('selected',i === j))
+	  }
+	  addEventListener('scroll', progress, {passive:true})
+	  progress()
+	  function locate() {
+	    const [id, line] = location.hash.slice(1).split('~')
+	    const target = document.getElementById(id)
+	    $('.trace')?.remove()
+	    $('.traced')?.classList.remove('traced')
+	    if (!target) return
+	    if (line && target.matches('.chunk')) {
+	      const c = chunks[target.dataset.chunk]
+	      $('.more',target)?.click()
+	      const pre = $('pre',target)
+	      if (pre.hidden) $('figcaption button:last-child',target).click()
+	      const row = c.numbers.indexOf(Number(line))
+	      if (row >= 0) {
+	        $('figcaption',target).after(element('div',c.path + ' · 第 ' + Number(line) + ' 行','trace'))
+	        pre.style.setProperty('--row',row)
+	        pre.classList.add('traced')
+	        const style = getComputedStyle(pre)
+	        const offset = parseFloat(style.paddingTop) + (row + .5) * parseFloat(style.lineHeight)
+	        scrollBy(0,pre.getBoundingClientRect().top + offset - innerHeight / 2)
+	        return
+	      }
+	    }
+	    target.scrollIntoView()
+	  }
+	  addEventListener('hashchange',locate)
+	  requestAnimationFrame(locate)
+	}
+~@
+
+<< 目录交互 >>= @
+	function cover() {
+	  if (last && last !== pages[0]) {
+	    const a = $('#start')
+	    a.href = last.url
+	    a.firstChild.textContent = '继续阅读 '
+	    a.title = last.title
+	  }
+	  const heads = all('.toc h3').filter(h => h.nextElementSibling?.matches('a'))
+	  const compact = $('#compact')
+	  const sync = () => {
+	    const show = heads.every(h => h.nextElementSibling?.hidden)
+	    compact.textContent = show ? '展开全部 ＋' : '折叠全部 −'
+	  }
+	  function fold(h, hide) {
+	    for (let a = h.nextElementSibling; a?.matches('a'); a = a.nextElementSibling) a.hidden = hide
+	    $('button', h).setAttribute('aria-expanded', String(!hide))
+	    sync()
+	  }
+	  for (const h of heads) {
+	    if (!h.nextElementSibling?.matches('a')) continue
+	    const b = button('', () => fold(h, !h.nextElementSibling.hidden))
+	    b.append(...h.childNodes)
+	    h.append(b)
+	    b.setAttribute('aria-expanded','true')
+	  }
+	  const groups = heads.filter(h => $('button', h))
+	  if (!groups.length) compact.hidden = true
+	  compact.onclick = () => {
+	    const hide = groups.some(h => !h.nextElementSibling.hidden)
+	    for (const h of groups) fold(h, hide)
+	    compact.textContent = hide ? '展开全部 ＋' : '折叠全部 −'
+	  }
+	}
+~@

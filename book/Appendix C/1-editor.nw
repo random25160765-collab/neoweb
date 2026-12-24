@@ -673,63 +673,9 @@ v2 的块名里带产物路径（`<<src/sort.c: merge>>=`），所以语言是"�
 	  return t ? line.slice(t.startIndex, t.endIndex) : null;
 	};
 
-	// nw 的注释 `%%…%%` 归结构，不归语言：C 会把这两个百分号读成取模。
-	// 规矩与 tangle 一样——按行成对、不跨行。这里不删掉，而是换成等长空白再交给语言：
-	// 列位置不变，注释里的引号也就带不坏后面那半行。
-	const mask_comments = (line) => {
-	  const spans = [];
-	  let at = 0;
-	  for (;;) {
-	    const a = line.indexOf("%%", at);
-	    if (a < 0) break;
-	    const b = line.indexOf("%%", a + 2);
-	    if (b < 0) break;
-	    spans.push([a, b + 2]);
-	    at = b + 2;
-	  }
-	  if (!spans.length) return { masked: line, spans };
-	  let out = "";
-	  let cut = 0;
-	  for (const [a, b] of spans) {
-	    out += line.slice(cut, a) + " ".repeat(b - a);
-	    cut = b;
-	  }
-	  return { masked: out + line.slice(cut), spans };
-	};
+	<< 遮住注释 >>
 
-	// 第一遍：file<ext> … @ 里出现的引用，记成"块名 → ext"。
-	// 一个块接进两个不同后缀时以第一次为准；纯片段查不到，体是单色。
-	async function languages(lines, registry) {
-	  const own = await registry.loadGrammar("source.nw");
-	  const map = new Map();
-	  let stack = vsctm.INITIAL;
-	  let ext = null;
-	  for (let i = 0; i < lines.length; i += 1) {
-	    const r = own.tokenizeLine(lines[i], stack);
-	    stack = r.ruleStack;
-	    // `file<c> x @` 与它的追加写法 `file<c> x += @` 都是"从这里开始按 c 读"。
-	    const opened = /^\s*file<([\w-]+)>\s+\S+\s*(?:\+=)?\s*@\s*$/.exec(lines[i]);
-	    if (opened) {
-	      ext = opened[1];
-	      continue;
-	    }
-	    // 单行糖 `file<c> x += << y >>;`：没有体，语言就落在这一个名字上。
-	    const sugar = /^\s*file<([\w-]+)>\s+\S+\s*\+=\s*<<\s*([^<>]+?)\s*>>/.exec(lines[i]);
-	    if (sugar) {
-	      map.set(sugar[2], sugar[1]);
-	      continue;
-	    }
-	    if (has(r, TERM)) {
-	      ext = null;
-	      continue;
-	    }
-	    if (!ext) continue;
-	    const name = textOf(r, NAME, lines[i]);
-	    // 块头也有 NAME：块头带 MARK（= 与 @），引用不带。
-	    if (name && !has(r, MARK)) map.set(name.trim(), ext);
-	  }
-	  return map;
-	}
+	<< 由接线找语言 >>
 
 	async function tokens(text) {
 	  const registry = await boot();
@@ -805,6 +751,65 @@ v2 的块名里带产物路径（`<<src/sort.c: merge>>=`），所以语言是"�
 	}
 
 	module.exports = { tokens };
+~@
+
+<< 遮住注释 >>= @
+	// nw 的注释 `%%…%%` 归结构，不归语言：C 会把这两个百分号读成取模。
+	// 规矩与 tangle 一样——按行成对、不跨行。这里不删掉，而是换成等长空白再交给语言：
+	// 列位置不变，注释里的引号也就带不坏后面那半行。
+	const mask_comments = (line) => {
+	  const spans = [];
+	  let at = 0;
+	  for (;;) {
+	    const a = line.indexOf("%%", at);
+	    if (a < 0) break;
+	    const b = line.indexOf("%%", a + 2);
+	    if (b < 0) break;
+	    spans.push([a, b + 2]);
+	    at = b + 2;
+	  }
+	  if (!spans.length) return { masked: line, spans };
+	  let out = "";
+	  let cut = 0;
+	  for (const [a, b] of spans) {
+	    out += line.slice(cut, a) + " ".repeat(b - a);
+	    cut = b;
+	  }
+	  return { masked: out + line.slice(cut), spans };
+	};
+~@
+
+<< 由接线找语言 >>= @
+	// 第一遍：file<ext> … @ 里出现的引用，记成"块名 → ext"。
+	// 一个块接进两个不同后缀时以第一次为准；纯片段查不到，体是单色。
+	async function languages(lines, registry) {
+	  const own = await registry.loadGrammar("source.nw");
+	  const map = new Map();
+	  let stack = vsctm.INITIAL;
+	  let ext = null;
+	  for (let i = 0; i < lines.length; i += 1) {
+	    const r = own.tokenizeLine(lines[i], stack);
+	    stack = r.ruleStack;
+	    // `file<c> x @` 与它的追加写法 `file<c> x += @` 都是"从这里开始按 c 读"。
+	    const opened = /^\s*file<([\w-]+)>\s+\S+\s*(?:\+=)?\s*@\s*$/.exec(lines[i]);
+	    if (opened) {
+	      ext = opened[1];
+	      continue;
+	    }
+	    const sugar = /^\s*file<([\w-]+)>\s+\S+\s*\+=\s*(.*);/.exec(lines[i]);
+	    if (!sugar && has(r, TERM)) {
+	      ext = null;
+	      continue;
+	    }
+	    if (!sugar && (!ext || has(r, MARK))) continue;
+	    const body = sugar ? sugar[2] : lines[i];
+	    for (const match of body.matchAll(/<<\s*([^<>]+?)\s*>>/g)) {
+	      const name = match[1].trim();
+	      if (!map.has(name)) map.set(name, sugar ? sugar[1] : ext);
+	    }
+	  }
+	  return map;
+	}
 ~@
 
 ## 七、渲染层：只报类别，颜色在客户端

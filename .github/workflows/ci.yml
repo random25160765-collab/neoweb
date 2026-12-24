@@ -23,7 +23,7 @@ jobs:
       - name: 语法与约束
         run: make check
 
-      - name: 破点用例
+      - name: 自举与集成测试
         run: make test
 
       - uses: actions/setup-node@v4
@@ -32,11 +32,16 @@ jobs:
 
       - name: 编辑器语法
         run: |
-          node tangle/editor/tools/gen-grammar.js
+          make grammar
+          node --check tangle/editor/extension.js
+          node --check tangle/editor/tokenize.js
           node -e "JSON.parse(require('fs').readFileSync('tangle/editor/syntaxes/nw.tmLanguage.json','utf8'))"
 
       - name: 整站
-        run: make web
+        run: |
+          make web md
+          node --check weave/reader.js
+          node tests/verify.cjs
 
       - name: 两个实现
         run: make crosscheck

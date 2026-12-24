@@ -110,9 +110,9 @@ file<hpp> templates @
 	````
 ~@
 
-## 六、`Makefile`：四条规则
+## 六、`Makefile`：五条规则
 
-查、展开、跑、清理，一条都不多。`find | sed` 那一行是本篇最难看的一处，但它必须有：路径里带空格时，`make` 会把一条路径切成两个词。
+查、展开、跑、排版、清理。改完问候语再运行 `make web`，就能从 `weave/index.html` 读回第一篇。`find | sed` 那一行是本篇最难看的一处，但它必须有：路径里带空格时，`make` 会把一条路径切成两个词。
 
 `check` 走 `nw tangle --check`：只读源、不写盘，退出码就是判定。
 
@@ -134,10 +134,13 @@ file<hpp> templates @
 		@cc -std=c99 -Wall -Wextra -o tangle/hello tangle/hello.c
 		@./tangle/hello
 
-	clean:
-		rm -rf tangle
+	web: $(SRC)
+		@$(NW) weave -o weave $(SRC)
 
-	.PHONY: all check run clean
+	clean:
+		rm -rf tangle weave
+
+	.PHONY: all check run clean web
 	)NWMK";
 	````
 ~@

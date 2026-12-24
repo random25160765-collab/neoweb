@@ -1,0 +1,73 @@
+# 当两个同名的命令对不上
+
+设想监控程序突然把板卡编号全显示成了零。打开设备成功，系统日志也很安静。先别换板子。若应用把接收区初始化成了零，随后忽略一次失败的查询，屏幕上会出现完全一样的症状。
+
+这是一个构造的诊断练习。为了让没有设备的人也能复现，我们把边界收窄到 Linux 的 ioctl 命令编码和返回值。内核里的字符设备注册、用户指针拷贝、真实硬件访问都留在练习之外。
+
+!! chardev_demo::
+
+## 先看调用者看见什么
+
+先故意给分派器一个旧命令号。收到 `-ENOTTY` 后检查缓冲区仍旧为零，再用正确的命令重试。第二次能读到非零值，两次查询之间唯一改变的是命令号。
+
+<< 两次询问 >>= @
+	int main(void) {
+	    struct info arg = {.flags = 1};
+	    int result = dispatch(OLD_GET, &arg);
+	    if (result != -ENOTTY || arg.device != 0) return 1;
+	    if (dispatch(GET_INFO, &arg) || arg.device != 42) return 2;
+	    printf("old=%#lx new=%#lx device=%u\n",
+	           (unsigned long)OLD_GET, (unsigned long)GET_INFO, arg.device);
+	    return 0;
+	}
+~@
+
+## 把宏拆开
+
+方向按用户空间的视角命名。`_IOW` 表示应用写给内核，`_IOWR` 还要读回结果。下面保留类型码、序号和结构体，只动一个方向。两个宏都叫「查询设备」也无济于事，分派时比较的是编码后的整数。
+
+<< 交换协议 >>= @
+	#include <errno.h>
+	#include <stdint.h>
+	#include <stdio.h>
+	#include <sys/ioctl.h>
+
+	struct info {
+	    uint32_t flags;
+	    uint32_t device;
+	};
+
+	#define OLD_GET  _IOW('N', 1, struct info)
+	#define GET_INFO _IOWR('N', 1, struct info)
+
+	_Static_assert(OLD_GET != GET_INFO, "direction participates in the command");
+	_Static_assert(_IOC_SIZE(GET_INFO) == sizeof(struct info), "encoded size");
+~@
+
+## 到底是谁返回了错误
+
+这里用普通函数模拟驱动一侧的返回约定。真正的用户态调用通常看见 `ioctl` 返回 -1，具体原因要读 `errno`。在这两层之间漏掉一次检查，协议不匹配就会伪装成一次成功的全零响应。
+
+<< 分派 >>= @
+	static int dispatch(unsigned long cmd, struct info *arg) {
+	    switch (cmd) {
+	    case GET_INFO:
+	        if (arg->flags & 1) arg->device = 42;
+	        return 0;
+	    default:
+	        return -ENOTTY;
+	    }
+	}
+~@
+
+file<c> ioctl_demo @
+	<< 交换协议 >>
+	<< 分派 >>
+	<< 两次询问 >>
+~@
+
+~::
+
+在 Linux 上运行 `cc -std=c11 tangle/examples/ioctl_demo.c -o /tmp/info && /tmp/info`。若接口已经发布，改变编码还涉及兼容旧客户端的问题。这个练习只负责把差异显露出来。
+
+dir examples += file<c> ioctl_demo;

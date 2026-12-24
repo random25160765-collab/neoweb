@@ -15,10 +15,10 @@ file<cpp> weave @
 	<< 着色 >>
 	<< 一个块 >>
 	<< 接线 >>
-	<< 样式 >>
 	<< 页面外壳 >>
 	<< 篇的身份 >>
 	<< 站点 >>
+	<< 阅读索引 >>
 	<< 左栏 >>
 	<< 上下章 >>
 	<< 目录页 >>
@@ -52,7 +52,10 @@ file<cpp> weave @
 	// 两个库各管一半：cmark 管散文，source-highlight 管代码的颜色。
 	#include <cmark-gfm-core-extensions.h>
 	#include <cmark-gfm.h>
+	#ifdef NW_COLOR
 	#include <srchilite/sourcehighlight.h>
+	#endif
+	#include "reader.hpp"
 
 	#include <algorithm>
 	// 增强那一步要起了两个外部引擎：临时文件、popen、waitpid 都在这儿。
@@ -78,6 +81,7 @@ weave 需要的只是每一块吃到哪一行。`line` 与 `end_line` 正是这�
 	struct Piece {
 		enum Kind { Prose, Chunk, Wire } kind = Prose;
 		size_t idx = 0;          // Chunk：chunks 里的下标
+		string source;
 		string key = "";         // Wire：file 的键，或 dir 的名字
 		bool is_dir = false;     // Wire：接的是目录还是文件
 		bool is_list = false;    // Wire：book/part 的清单体（照原文排，没有实例）
@@ -104,52 +108,7 @@ weave 需要的只是每一块吃到哪一行。`line` 与 `end_line` 正是这�
 			b.end = c.end_line > c.line ? c.end_line : c.line;
 			at[c.line] = b;
 		}
-		// 一个对象可能有几段（`+=` 每一次都开一段），所以走 spans 而不是一对行号。
-		// spans 缺了（没闭合的块）就退回 line/end_line：少丢一点，比整篇塌掉好。
-		auto splice = [&](const string& key, bool is_dir, bool is_list, int line, int end,
-		                  const vector<Span>& spans) {
-			if (line <= 0) return;
-			if (spans.empty()) {
-				if (end <= line) return;
-				Block b;
-				b.piece.kind = Piece::Wire;
-				b.piece.key = key;
-				b.piece.is_dir = is_dir;
-				b.piece.is_list = is_list;
-				b.end = end;
-				at[line] = b;
-				return;
-			}
-			for (const Span& sp : spans) {
-				if (sp.end <= sp.begin) continue;
-				Block b;
-				b.piece.kind = Piece::Wire;
-				b.piece.key = key;
-				b.piece.is_dir = is_dir;
-				b.piece.is_list = is_list;
-				b.end = sp.end;
-				at[sp.begin] = b;
-			}
-		};
-		for (const auto& kv : doc.files) {
-			const FileNode& f = kv.second;
-			if (f.src_file != src) continue;
-			splice(kv.first, false, false, f.line, f.end_line, f.spans);
-		}
-		for (const auto& kv : doc.dirs) {
-			const DirNode& d = kv.second;
-			if (d.src_file != src) continue;
-			splice(kv.first, true, false, d.line, d.end_line, d.spans);
-		}
-		// 书与部也是接线的一种：它们的体是清单，既不是散文也不是实现。
-		// 不给 key——清单里没有实例可链，wire_html 照原文排就对了。
-		for (const auto& kv : doc.parts) {
-			const PartDef& p = kv.second;
-			if (p.src_file != src) continue;
-			splice(string(), false, true, p.line, 0, p.spans);
-		}
-		if (doc.book.src_file == src) splice(string(), false, true, doc.book.line, 0, doc.book.spans);
-
+		<< 按来源剪开书页 >>
 		vector<Piece> out;
 		vector<string> prose;
 		int prose_first = 0;
@@ -173,6 +132,7 @@ weave 需要的只是每一块吃到哪一行。`line` 与 `end_line` 正是这�
 			Piece p = it->second.piece;
 			int end = it->second.end;
 			p.first = no;
+			p.source = src;
 			for (int k = no; k <= end && k <= total; ++k) p.lines.push_back(lines[k - 1]);
 			out.push_back(p);
 			no = end;   // 整块跳过：块里的行由那一块自己排，不再走散文
@@ -182,7 +142,39 @@ weave 需要的只是每一块吃到哪一行。`line` 与 `end_line` 正是这�
 	}
 ~@
 
-有四处值得说：
+<< 按来源剪开书页 >>= @
+	// 一个对象可能有几段（`+=` 每一次都开一段），所以走 spans 而不是一对行号。
+	auto splice = [&](const string& key, bool is_dir, bool is_list, const vector<Span>& spans) {
+		for (const Span& sp : spans) {
+			if (sp.file != src || sp.end < sp.begin) continue;
+			Block b;
+			b.piece.kind = Piece::Wire;
+			b.piece.key = key;
+			b.piece.is_dir = is_dir;
+			b.piece.is_list = is_list;
+			b.end = sp.end;
+			at[sp.begin] = b;
+		}
+	};
+	for (const auto& kv : doc.files) {
+		const FileNode& f = kv.second;
+		splice(kv.first, false, false, f.spans);
+	}
+	for (const auto& kv : doc.dirs) {
+		const DirNode& d = kv.second;
+		splice(kv.first, true, false, d.spans);
+	}
+	// 书与部也是接线的一种：它们的体是清单，既不是散文也不是实现。
+	// 不给 key——清单里没有实例可链，wire_html 照原文排就对了。
+	for (const auto& kv : doc.parts) {
+		const PartDef& p = kv.second;
+		splice(string(), false, true, p.spans);
+	}
+	splice(string(), false, true, doc.book.spans);
+	splice(string(), false, true, doc.scope_marks);
+~@
+
+有五处值得说。
 
 - 散文段连空行一起留。Markdown 靠空行分段、收表格、认列表；先裁掉再渲染，段落会粘成一团。
 - 只收本篇的块。同一个 `Document` 里有全书所有篇的块、所有 file 与 dir，按 `src_file` 滤一道，别的篇的东西不会在这里冒出来。
@@ -196,7 +188,7 @@ weave 需要的只是每一块吃到哪一行。`line` 与 `end_line` 正是这�
 
 不写。理由与勤懒无关：Markdown 的坑（嵌套列表、表格对齐、行内代码里含反引号、链接里含括号）是几十个边界条件，自己写就得一条条踩，而这些坑与这本书要讲的东西无关。用一个成熟的 GFM 解析器，等于把排版正确这件事交出去，把注意力留给顺序与密度，那才是 weave 要回答的问题。
 
-代价写在明处：新机器 `make` 之前要装 `libcmark-gfm` 与 `source-highlight`。这个代价可以接受，因为它只落在构建机上，不落在读者身上。
+新机器 `make` 之前要装 `libcmark-gfm`，想给代码着色还可以装上 `source-highlight`。这个代价可以接受，因为它只落在构建机上，不落在读者身上。
 
 ## 五、适配层：一个递归，两种节点
 
@@ -251,62 +243,8 @@ cmark 给出的是一棵节点树。这里不再做一层自己的 AST，直接�
 `md_inline` 与 `md_block` 各占一条链，互相调用。它们的内容就是一张对照表：
 
 << 两种节点 >>= @
-	// 公式只做标记，不做排版：`$…$` 包一层 span，TeX 原样留在里面。
-	// 排版要一个 TeX 引擎，那是增强篇的事——这里多写一个字都会让它晚一步才看见。
-	void math_text(const string& s, std::ostringstream& out) {
-		size_t at = 0;
-		while (at < s.size()) {
-			size_t a = s.find('$', at);
-			if (a == string::npos) break;
-			if (a > 0 && s[a - 1] == '\\') {   // \$ 是美元符号，不是公式
-				out << html_escape(s.substr(at, a + 1 - at));
-				at = a + 1;
-				continue;
-			}
-			size_t b = s.find('$', a + 1);
-			if (b == string::npos) break;
-			out << html_escape(s.substr(at, a - at));
-			out << "<span class=\"math\">" << html_escape(s.substr(a, b + 1 - a)) << "</span>";
-			at = b + 1;
-		}
-		if (at < s.size()) out << html_escape(s.substr(at));
-	}
-
-	void md_inline(cmark_node* n, std::ostringstream& out) {
-		string t = cmark_node_get_type_string(n);
-		if (t == "text") {
-			string s = inert(cmark_node_get_literal(n));
-			if (s.find('$') == string::npos)
-				out << html_escape(s);
-			else
-				math_text(s, out);
-			return;
-		}
-		if (t == "softbreak") { out << "\n"; return; }
-		if (t == "linebreak") { out << "<br>\n"; return; }
-		if (t == "code") {
-			out << "<code>" << html_escape(inert(cmark_node_get_literal(n))) << "</code>";
-			return;
-		}
-		if (t == "emph") { out << "<em>"; md_inlines(n, out); out << "</em>"; return; }
-		if (t == "strong") { out << "<strong>"; md_inlines(n, out); out << "</strong>"; return; }
-		if (t == "strikethrough") { out << "<del>"; md_inlines(n, out); out << "</del>"; return; }
-		if (t == "link") {
-			out << "<a href=\"" << html_escape(inert(cmark_node_get_url(n))) << "\">";
-			md_inlines(n, out);
-			out << "</a>";
-			return;
-		}
-		if (t == "image") {
-			// 这本书没有外部图片：出现 <img> 多半是路径写错，宁可显示成一个显眼的记号。
-			out << "<span class=\"miss\">［图：" << html_escape(inert(cmark_node_get_url(n))) << "］</span>";
-			return;
-		}
-		if (t == "html_inline") { out << inert(cmark_node_get_literal(n)); return; }
-		md_inlines(n, out);   // 不认识的容器：至少别丢内容
-	}
-
-	// 这一段的纯文字（跨 softbreak 也接上）：只用来判断"整段是不是一条公式"。
+	<< 标记行内公式 >>
+	<< 行内的递归 >>
 	string literal_text(cmark_node* n) {
 		string s;
 		for (cmark_node* c = cmark_node_first_child(n); c; c = cmark_node_next(c)) {
@@ -374,7 +312,7 @@ cmark 给出的是一棵节点树。这里不再做一层自己的 AST，直接�
 			return;
 		}
 		if (t == "thematic_break") { out << "<hr>\n"; return; }
-		if (t == "html_block") { out << inert(cmark_node_get_literal(n)); return; }
+		if (t == "html_block") { out << html_escape(inert(cmark_node_get_literal(n))); return; }
 		if (t == "table") {
 			// 表头先出（cmark 里它一定是第一个孩子），其余行进 tbody：
 			// 没有 tbody 时，有些浏览器会把表格内容当成游离节点。
@@ -408,6 +346,67 @@ cmark 给出的是一棵节点树。这里不再做一层自己的 AST，直接�
 	}
 ~@
 
+<< 标记行内公式 >>= @
+	// 公式只做标记，不做排版：`$…$` 包一层 span，TeX 原样留在里面。
+	// 排版要一个 TeX 引擎，那是增强篇的事——这里多写一个字都会让它晚一步才看见。
+	void math_text(const string& s, std::ostringstream& out) {
+		size_t at = 0;
+		while (at < s.size()) {
+			size_t a = s.find('$', at);
+			if (a == string::npos) break;
+			if (a > 0 && s[a - 1] == '\\') {   // \$ 是美元符号，不是公式
+				out << html_escape(s.substr(at, a + 1 - at));
+				at = a + 1;
+				continue;
+			}
+			size_t b = s.find('$', a + 1);
+			if (b == string::npos) break;
+			out << html_escape(s.substr(at, a - at));
+			out << "<span class=\"math\">" << html_escape(s.substr(a, b + 1 - a)) << "</span>";
+			at = b + 1;
+		}
+		if (at < s.size()) out << html_escape(s.substr(at));
+	}
+~@
+
+<< 行内的递归 >>= @
+	void md_inline(cmark_node* n, std::ostringstream& out) {
+		string t = cmark_node_get_type_string(n);
+		if (t == "text") {
+			string s = inert(cmark_node_get_literal(n));
+			if (s.find('$') == string::npos)
+				out << html_escape(s);
+			else
+				math_text(s, out);
+			return;
+		}
+		if (t == "softbreak") { out << "\n"; return; }
+		if (t == "linebreak") { out << "<br>\n"; return; }
+		if (t == "code") {
+			out << "<code>" << html_escape(inert(cmark_node_get_literal(n))) << "</code>";
+			return;
+		}
+		if (t == "emph") { out << "<em>"; md_inlines(n, out); out << "</em>"; return; }
+		if (t == "strong") { out << "<strong>"; md_inlines(n, out); out << "</strong>"; return; }
+		if (t == "strikethrough") { out << "<del>"; md_inlines(n, out); out << "</del>"; return; }
+		if (t == "link") {
+			out << "<a href=\"" << html_escape(inert(cmark_node_get_url(n))) << "\">";
+			md_inlines(n, out);
+			out << "</a>";
+			return;
+		}
+		if (t == "image") {
+			// 这本书没有外部图片：出现 <img> 多半是路径写错，宁可显示成一个显眼的记号。
+			out << "<span class=\"miss\">［图：" << html_escape(inert(cmark_node_get_url(n))) << "］</span>";
+			return;
+		}
+		if (t == "html_inline") { out << html_escape(inert(cmark_node_get_literal(n))); return; }
+		md_inlines(n, out);   // 不认识的容器：至少别丢内容
+	}
+
+	// 这一段的纯文字（跨 softbreak 也接上）：只用来判断"整段是不是一条公式"。
+~@
+
 三条取舍：
 
 图片不渲染成 `<img>`。这本书的插图都是代码块与表格，真出现一个图路径，多半是写错了；显示成一个显眼的记号，比页面上一个空图标更容易被发现。
@@ -421,6 +420,8 @@ cmark 给出的是一棵节点树。这里不再做一层自己的 AST，直接�
 到这里，一篇源已经能切成散文段与块的序列，散文段也能变成 HTML 片段。但页还不存在：块怎么画、页怎么排，都还没有。
 
 所以这一篇的验收只到编译这一层：
+
+> 本章前四篇保留了当初逐步编译 `weave.cpp` 的记录。今天还要从后面的篇目装配阅读器。在仓库根目录运行 `make check web`，可以一次检查并排出全书。
 
 ```
 python3 bootstrap.py check book/skeleton.nw book/Chapter\ 5/1-markdown.nw

@@ -2,11 +2,11 @@
 
 四个部件都在了：散文能变 HTML，块能成卡片，目录能读，身份能算。这一篇把它们接上，让 `weave` 真的写出文件。
 
-接线添十个名字：`<< 站点 >>`、`<< 左栏 >>`、`<< 上下章 >>`、`<< 目录页 >>`、`<< 一页 >>`、`<< 树的零件 >>`、`<< 命名空间树 >>`、`<< 文件树 >>`、`<< 两棵树 >>`、`<< 铺开 >>`。前面九个都是拼字符串，最后一个才写盘。
+接线添十一个名字：`<< 站点 >>`、`<< 阅读索引 >>`、`<< 左栏 >>`、`<< 上下章 >>`、`<< 目录页 >>`、`<< 一页 >>`、`<< 树的零件 >>`、`<< 命名空间树 >>`、`<< 文件树 >>`、`<< 两棵树 >>`、`<< 铺开 >>`。前面十个都是拼字符串，最后一个才写盘。
 
 ## 一、两张表
 
-`chunk_html` 需要两样东西：这一块落在哪些产物（显示在卡片右上角），它链到哪个锚点（实例行要变成链接）。两样都是整本书范围的表，不能一页一算；而链接那一样还有个细节：同页的锚点是 `#c-3`，跨页是 `1-types.html#c-3`。
+`chunk_html` 需要两样东西：这一块落在哪些产物（显示在卡片右上角），它链到哪个锚点（实例行要变成链接）。两样都要从整本书搜集，每页只能换个相对位置来看；而链接那一样还有个细节：同页的锚点是 `#c-3`，跨页是 `1-types.html#c-3`。
 
 所以表里存的是块在哪一页、第几号，前缀在渲染当前页时再加。
 
@@ -52,11 +52,11 @@
 
 ## 二、左栏
 
-左栏是整本书的目录，每一页上都有。它只做三件事：部名分段，篇名成行，当前篇加重。部可以嵌套，所以它是一个递归；缩进交给样式里的 `.sub`，数据这边不必记自己在第几层：深度是排版问题，不是数据问题。
+左栏是整本书的目录，每篇正文旁边都有。它只做三件事：部名分段，篇名成行，当前篇加重。部可以嵌套，所以它是一个递归。正文导航按先序铺平，同一部里的散篇与子部交错时，散篇也保留自己的位置。
 
 << 左栏 >>= @
 	// 左栏：部 → 篇，当前篇加重。名字来自各篇自己的 `# 标题`，不来自书。
-	// 部可以嵌套：子部裹进一层 .sub，缩进交给样式，数据里不记深度。
+	// 递归时保持篇与子部在清单里的次序。
 	string nav_parts(const vector<Part>& parts, const string& here) {
 		std::ostringstream out;
 		for (const Part& p : parts) {
@@ -66,7 +66,7 @@
 				out << "<a" << (s == here ? " class=\"here\"" : "") << " href=\"" << html_escape(s)
 				    << ".html\">" << html_escape(page_title(f)) << "</a>";
 			}
-			if (!p.kids.empty()) out << "<div class=\"sub\">" << nav_parts(p.kids, here) << "</div>";
+			if (!p.kids.empty()) out << nav_parts(p.kids, here);
 		}
 		return out.str();
 	}
@@ -76,9 +76,6 @@
 		if (!book.title.empty())
 			out << "<a class=\"title\" href=\"index.html\">" << html_escape(book.title) << "</a>";
 		out << nav_parts(book.parts, here);
-		// 两棵树不是"篇"，但它们是整本书的两个视图，所以也得从每一页进得去。
-		out << "<div class=\"part" << (here == "tree" ? " here" : "") << "\">图</div>";
-		out << "<a href=\"tree.html#ns\">命名空间树</a><a href=\"tree.html#code\">文件树</a>";
 		return out.str();
 	}
 ~@
@@ -120,33 +117,55 @@
 
 ## 四、目录页
 
-整本书还要有一个入口页：按部列出所有篇。它不是首页文章，是一张索引，所以不带当前篇高亮（没有哪一篇算当前），也不带上下章。部嵌套时标题层级跟着深度走，最深收到 `<h6>`；再深就不是目录，是迷宫了。
+整本书还要有一个入口页：按部列出所有篇。它不是首页文章，是一张索引，所以不带当前篇高亮（没有哪一篇算当前），也不带上下章。部嵌套时沿清单递归，先后与“下一篇”相同。部和篇各有一套编号，翻到任意一篇，可以用页首的篇号查回卷首。
 
 << 目录页 >>= @
-	// 目录页：按部列出全部篇。它是索引，不是文章：没有"当前篇"，也没有上下章。
-	// 部可以嵌套，标题层级跟着深度走；散篇没有部名，就只剩一张列表。
-	string index_parts(const vector<Part>& parts, int depth) {
-		std::ostringstream out;
-		int level = depth + 2 > 6 ? 6 : depth + 2;
-		for (const Part& p : parts) {
-			if (!p.title.empty())
-				out << "<h" << level << ">" << html_escape(p.title) << "</h" << level << ">\n";
-			if (!p.files.empty()) {
-				out << "<ul class=\"toc\">\n";
-				for (const string& f : p.files)
-					out << "<li><a href=\"" << html_escape(slug(f)) << ".html\">" << html_escape(page_title(f))
-					    << "</a></li>\n";
-				out << "</ul>\n";
+	// 有标题的 part 是目录中的一节。散篇和嵌套的部保持出现顺序。
+	void contents(std::ostringstream& out, const vector<Part>& parts, size_t& n, size_t& group) {
+		for (const auto& p : parts) {
+			if (!p.title.empty()) {
+				++group;
+				out << "<h3><small>" << (group < 10 ? "0" : "") << group << "</small>"
+				    << html_escape(p.title) << "</h3>";
 			}
-			out << index_parts(p.kids, depth + 1);
+			for (const auto& src : p.files) {
+				++n;
+				out << "<a class=\"chapter\" href=\"" << slug(src) << ".html\"><small>"
+				    << (n < 10 ? "0" : "") << n << "</small><span>" << html_escape(page_title(src))
+				    << "</span><i>↗</i></a>";
+			}
+			contents(out, p.kids, n, group);
 		}
-		return out.str();
 	}
 
-	string index_html(const Book& book) {
+	string index_html(const Document& doc, const Book& book) {
 		std::ostringstream out;
-		out << "<h1>" << html_escape(book.title.empty() ? string("目录") : book.title) << "</h1>\n";
-		out << index_parts(book.parts, 0);
+		string intro;
+		for (const auto& p : read_source(doc, book.order.front())) {
+			if (p.kind != Piece::Prose) break;
+			for (const auto& line : p.lines) {
+				auto text = trim(line);
+				if (text.empty() || text.front() == '#' || has_prefix(text, "%%")) continue;
+				if (!has_prefix(text, "```") && text.size() < 440) intro = text;
+				break;
+			}
+			break;
+		}
+		out << "<section class=\"cover\"><div class=\"preface\"><div class=\"eyebrow\">LITERATE PROGRAMMING</div>"
+		    << "<h1 class=\"" << (book.title.size() > 10 ? "long" : "") << "\">" << html_escape(book.title) << "</h1>";
+		if (!intro.empty()) out << "<p>" << html_escape(intro) << "</p>";
+		out << "<div class=\"actions\"><a class=\"primary\" id=\"start\" href=\"" << slug(book.order.front())
+		    << ".html\">开始阅读 <span>→</span></a><a href=\"source.html\">浏览源码 ↗</a></div></div>"
+		    << "<div class=\"plate\">" << COVER << "</div></section>";
+		size_t n = 0, group = 0;
+		out << "<section id=\"chapters\" class=\"catalog\"><div><div class=\"heading\"><h2>全书目录</h2>"
+		    << "<button id=\"compact\">折叠全部 −</button></div><div class=\"toc\">";
+		contents(out, book.parts, n, group);
+		out << "</div></div><div class=\"inventory\"><h2>书中索引</h2>"
+		    << "<a href=\"#chapters\" id=\"essay-count\"><span>篇章</span>" << n << "</a>"
+		    << "<a href=\"tree.html#ns\"><span>代码块</span>" << doc.chunks.size() << "</a>"
+		    << "<a href=\"source.html\"><span>产物文件</span>" << file_paths(doc).size() << "</a>"
+		    << "<a class=\"jump\" href=\"graph.html\">探索引用关系 <span>↗</span></a></div></section>";
 		return out.str();
 	}
 ~@
@@ -183,11 +202,11 @@
 
 一本书有两个空间，读者需要两个入口。名字的空间由 `!! x::` 与块名里的 `::` 分出层级；盘上的空间是 `top` 往下挂的目录、产物文件，以及文件直接接上的块。前者回答这个项目有哪些部件，后者回答这一块会落进哪个文件。两套图放在同一页，是因为它们是同一件事的两个坐标；分成两页，读者就要记两个地址。
 
-树都是纯 HTML 的嵌套列表，折叠交给 `<details>`/`<summary>`：没有脚本，没有布局引擎，打印出来是一棵缩进的树。
+树都是纯 HTML 的嵌套列表，折叠交给 `<details>`/`<summary>`：关掉脚本也能逐枝开合，打印出来是一棵缩进的树。脚本只补上全树筛选、批量展开和跨视图跳转。
 
 << 树的零件 >>= @
 	// 树的壳：有孩子就折得起来，没有就是一行。两棵树共用同一个壳——
-	// 折叠由浏览器自己管，页面上没有一行脚本。
+	// 单个节点直接用原生 details，批量折叠交给阅读器。
 	// 有孩子的挂 `branch`：样式靠它把"组头"与"叶子"分开，不然整棵树像一列平铺的行。
 	string tree_shell(const string& head, const string& kids) {
 		if (kids.empty()) return "<li>" + head + "</li>\n";
@@ -313,6 +332,7 @@
 	void fs_walk(const Document& doc, const DirNode& d, FsNode& n) {
 		for (const Mount& mt : d.mounts) {
 			if (mt.is_dir) {
+				if (mt.name == "top") continue;
 				n.kids.push_back(FsNode::Kid{true, mt.name, mt.name});
 				auto it = doc.dirs.find(mt.name);
 				if (it != doc.dirs.end()) fs_walk(doc, it->second, n.sub[mt.name]);
@@ -327,7 +347,7 @@
 
 	// 文件下面是它直接接上的块，到这儿就停：再往下是调用链，那件事正文里做过了，
 	// 而且更准——每一块的实例行都是链接。树管"在哪儿"，正文管"由什么组成"。
-	string fs_nodes(const Document& doc, const Ctx& ctx, const FsNode& n) {
+	string fs_nodes(const Document& doc, const Ctx& ctx, const FsNode& n, string prefix = "") {
 		std::ostringstream out;
 		for (const FsNode::Kid& k : n.kids) {
 			if (!k.is_dir) {
@@ -339,11 +359,11 @@
 						lane << miss_leaf(in.name);
 					}
 				}
-				out << tree_shell("<span class=\"file\">" + html_escape(k.label) + "</span>", lane.str());
+				out << tree_shell("<span class=\"file\" data-path=\"" + html_escape(prefix + k.label) + "\">" + html_escape(k.label) + "</span>", lane.str());
 				continue;
 			}
 			auto it = n.sub.find(k.key);
-			string kids = it == n.sub.end() ? string() : fs_nodes(doc, ctx, it->second);
+			string kids = it == n.sub.end() ? string() : fs_nodes(doc, ctx, it->second, prefix + k.label + "/");
 			out << tree_shell("<span class=\"dir\">" + html_escape(k.label) + "/</span>", kids);
 		}
 		return out.str();
@@ -364,19 +384,14 @@
 名字错在树里不报错，画一条划掉的名字就够了：报错是 tangle 的事。渲染器少一个链接不该让整页塌掉，这和正文里那些空 `catch` 是同一条规矩。
 
 << 两棵树 >>= @
-	// 两个视图一页装。树是页码之外的第二种坐标，读者要能从这里回到正文。
 	string tree_html(const Document& doc, const Book& book) {
 		Ctx ctx = make_ctx(doc, book, "tree");
-		NsNode root = ns_tree(doc);
 		std::ostringstream out;
-		out << "<h1>两棵树</h1>\n<p class=\"lead\">第一棵是名字的空间，第二棵是盘上的空间。"
-		    << "同一块在两棵树里用同一个 q- 号；名字都能点回正文，正文卡片右上角的「图」跳回这里。</p>\n";
-		out << "<h2 id=\"ns\">命名空间树</h2>\n<p class=\"lead\">节点是命名空间，叶子是块。"
-		    << "没有命名空间的块挂在根上；声明过但一块都没有的命名空间也留着——空的东西也是结构。</p>\n";
-		out << "<ul class=\"tree\">" << ns_nodes(doc, ctx, root, "") << "</ul>\n";
-		out << "<h2 id=\"code\">文件树</h2>\n<p class=\"lead\">tangle 要铺出来的那棵：根是 top，往下是目录与产物文件，"
-		    << "文件下面直接接上的块。空目录留着，没写内容的文件不画——它不落盘。</p>\n";
-		out << "<ul class=\"tree\">" << fs_tree(doc, ctx) << "</ul>\n";
+		out << "<h1>结构索引</h1><p class=\"lead\"><a href=\"#ns\">命名空间 ↓</a>　/　<a href=\"#code\">产物文件 ↓</a></p>";
+		out << "<div class=\"trees\"><section><h2 id=\"ns\">命名空间</h2><p class=\"lead\">按全名查找定义。文件标签列出展开这段代码的产物。</p>";
+		out << "<ul class=\"tree\">" << ns_nodes(doc, ctx, ns_tree(doc), "") << "</ul>";
+		out << "</section><section><h2 id=\"code\">产物文件</h2><p class=\"lead\">按写盘位置浏览。每个文件下列出直接接入的块。</p>";
+		out << "<ul class=\"tree\">" << fs_tree(doc, ctx) << "</ul></section></div>";
 		return out.str();
 	}
 ~@
@@ -385,43 +400,109 @@
 
 ## 七、铺开
 
-最后一步是写盘。规则只有三条：目录建出来，每篇一个文件，名字不能撞；此外整本书还多两张不属于任何篇的页：目录页与两棵树。
+最后一步是写盘。规则只有三条：目录建出来，每篇一个文件，名字不能撞；此外整本书还多四页，分别给目录、两棵树、源码和引用关系。
 
 << 铺开 >>= @
-	// 铺开：目录建好，每篇一个文件，最后补目录页与两棵树。
-	// 每一页落盘之前先过一遍增强：公式与图在那一刻才变成真正的标记。
 	int weave(const Document& doc, const Book& book, const string& outdir) {
-		if (book.parts.empty()) throw Error(doc.main_file, 0, "目录是空的：没有一篇可写");
+		if (book.order.empty()) throw Error(doc.main_file, 0, "目录是空的：没有一篇可写");
 		std::filesystem::create_directories(outdir);
-		// vendor 不在书里：它是 `make deps` 放在 tangle/ 下的构建产物，位置是构建约定。
-		// 书在 book/ 下，从书的路径推不出 vendor——这一处没有可推的关系，就不装成能推。
-		string vendor = "tangle/vendor/katex";
-		set<string> used;
-		int n = 0;
-		for (const string& src : book.order) {
-			string name = slug(src);
-			if (!used.insert(name).second)
-				throw Error(src, 0, "两篇会写成同一个文件：" + name + ".html");
-			write_file(outdir + "/" + name + ".html", enhance_page(page_html(doc, book, src), vendor));
-			++n;
-		}
-		write_file(outdir + "/index.html",
-		           enhance_page(page_shell(book.title, nav_html(book, ""), index_html(book)), vendor));
-		write_file(outdir + "/tree.html",
-		           enhance_page(page_shell("两棵树", nav_html(book, "tree"), tree_html(doc, book)), vendor));
-		return n + 2;
+		const string vendor = "tangle/vendor/katex";
+		int count = 0;
+		auto save = [&](const string& name, const string& text) {
+			write_file(outdir + "/" + name + ".html", text);
+			++count;
+		};
+		write_file(outdir + "/reader.css", STYLE);
+		write_file(outdir + "/reader.js", SCRIPT);
+		write_file(outdir + "/library.js", reader_data(doc, book, make_ctx(doc, book, "")));
+		for (const string& src : book.order)
+			save(slug(src), enhance_page(page_html(doc, book, src), vendor));
+		save("index", page_shell(book.title, "", index_html(doc, book), "home"));
+		save("tree", page_shell("结构", "", tree_html(doc, book), "tree"));
+		for (const string& view : {string("source"), string("graph")})
+			save(view, page_shell(view == "source" ? "源码" : "引用", "",
+			     "<noscript>此视图需要 JavaScript。<a href=\"tree.html\">打开静态结构索引</a></noscript>", view));
+		return count;
 	}
 ~@
 
-返回写了几页，和 `tangle` 返回写了几个文件是同一个约定：调用方要用它区分什么都没写与写了三十页，让它自己数就会和实现慢慢对不上。数是 `n + 2` 而不是 `n + 1`：目录页与两棵树都是整本书的，不挂在任何一篇下面，但它们确实落到了盘上；少算一张，就等于告诉读者这本书只有三十四页。
+返回写了几页，和 `tangle` 返回写了几个文件是同一个约定。调用方要用它区分什么都没写与写了三十页，让它自己数就会和实现慢慢对不上。过去的 `n + 2` 只算了目录页和两棵树。现在每写出一页就计一次数，源码与引用两页也在其中。
 
-`tree.html` 这个名字不进 `used` 检查：它不来自篇，也就不会与篇撞车；真要撞，撞的是一个写死的位置，改名字比报错快。
+`index.html`、`tree.html`、`source.html`、`graph.html` 归整本书所有。以 `tree.nw` 为例，篇当然可以取这个名字，写盘时给它另取一个不会撞车的地址。
 
-`used` 这个集合是唯一一处重复命名检查。`slug` 只取基名，撞车是迟早的事（同一本书里 `Chapter 2/2-types.nw` 与 `Chapter 3/2-types.nw` 都会变成 `2-types.html`），而这类错误若拖到写盘，只会得到一个文件静默覆盖另一个：页面上少一章，构建日志里什么都没有。
+最早在写盘时用 `used` 这个集合检查重名。那时 `slug` 只取基名，撞车是迟早的事（同一本书里 `Chapter 2/2-types.nw` 与 `Chapter 3/2-types.nw` 都会变成 `2-types.html`），而这类错误若拖到写盘，只会得到一个文件静默覆盖另一个：页面上少一章，构建日志里什么都没有。现在 `build_book` 先查完全书，再生成任何一页的链接。
+
+### 从产物翻回原稿
+
+`fragment.c` 中两次调用 `print_rule()`，综合时会得到两条记录。它们在产物中的行号不同，原稿的坐标却相同。把这个对应关系带出综合器，读者便能从任意一次调用回到同一个定义。
+
+这里把 `file_lines` 交给两个读者。写盘时只取文字，排版时另存每行的来源。为分段临时补的空行没有作者，来源一栏就留空。书中有意展示的未完成程序也能排版，预览某个文件失败时，索引会在该文件的位置保留原因。
+
+一张引用图可能很小，展开却要走指数多条路径。整本书的源码预览共用二十万步块体行处理预算，耗尽时可以继续读原文。直接运行 `nw tangle` 生成程序不受这项预览限制。
+
+<< 阅读索引 >>= @
+	// 序列化时沿用编译器的名字查找。缺一块也能读书，丢失的边保留原名。
+	string reference(const Document& doc, const string& name, const vector<string>& ns) {
+		string full = reference_name(name, ns);
+		auto hit = doc.index.find(full);
+		return hit == doc.index.end() ? json_str(full) : std::to_string(hit->second);
+	}
+
+	string reader_data(const Document& doc, const Book& book, const Ctx& ctx) {
+		std::ostringstream out;
+		out << "const library = {pages:[\n";
+		for (const auto& src : book.order) {
+			string prose;
+			for (const Piece& p : read_source(doc, src))
+				if (p.kind == Piece::Prose) prose += join_lines(p.lines) + "\n";
+			out << "[" << json_str(page_title(src)) << "," << json_str(slug(src) + ".html")
+			    << "," << json_str(src) << "," << json_str(prose) << "],\n";
+		}
+		out << "], chunks:[\n";
+		for (size_t i = 0; i < doc.chunks.size(); ++i) {
+			const Chunk& c = doc.chunks[i];
+			out << "[" << json_str(c.name) << "," << json_str(ctx.href.at(i)) << ","
+			    << json_str(c.src_file) << "," << c.line << ",[";
+			string body;
+			for (const Line& l : c.lines) {
+				if (l.kind == Line::Inst) {
+					out << reference(doc, l.name, l.ns) << ",";
+					body += l.indent + "<< " + l.name + " >>\n";
+				} else body += l.text + "\n";
+			}
+			out << "]," << json_str(body) << "," << c.todo << ",[";
+			for (const Line& l : c.lines) out << l.no << ",";
+			out << "]],\n";
+		}
+		out << "], files:[\n";
+		size_t budget = 200000;
+		for (const auto& entry : file_paths(doc)) {
+			auto found = doc.files.find(entry.first);
+			if (found == doc.files.end() || !found->second.touched) continue;
+			const auto& f = found->second;
+			out << "[" << json_str(entry.second) << ",[";
+			for (const auto& in : f.body) out << reference(doc, in.name, in.ns) << ",";
+			out << "],";
+			try {
+				auto lines = file_lines(doc, f, budget);
+				out << "[";
+				for (const auto& line : lines)
+					out << "[" << (line.no ? std::to_string(line.chunk) : "-1")
+					    << "," << line.no << "," << json_str(line.text) << "],";
+				out << "]";
+			} catch (const Error& e) {
+				out << json_str(e.where());
+			}
+			out << "],\n";
+		}
+		out << "]};\n";
+		return out.str();
+	}
+~@
 
 ## 八、跑起来
 
-到这一篇为止，weave 的四个部件接齐了，临时豁免取消：
+下面是当初第一次拿掉临时豁免的编译记录。到这一篇为止，weave 的四个部件接齐了。
 
 ```
 python3 bootstrap.py tangle -o /tmp/w5 book/skeleton.nw "book/Chapter 3"/*.nw book/Chapter\ 4/1-cli.nw book/Chapter\ 5/*.nw
