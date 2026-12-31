@@ -1,12 +1,10 @@
 # 外部工具与依赖边界
 
-`nw` 二进制本身只使用 C++ 标准库和操作系统自带的套接字接口：编译它只需要 g++（或 clang++）与 Python 3。早先 `weave` 依赖 `libcmark-gfm` 渲染 Markdown、依赖 `libsource-highlight` 给代码着色，两条链都要用 `pkg-config` 拼接链接参数，新机器上少装一个开发包就无法编译。
+`nw` 二进制使用 C++ 标准库和操作系统自带的套接字接口；编译它需要 g++（或 clang++）与 Python 3。阅读器由前端负责渲染：Markdown 交给浏览器中的 markdown-it，代码着色交给 highlight.js，公式交给 KaTeX，DOT 交给 Graphviz WASM。
 
-阅读器改为前端全渲染之后，这两个库退出了 C++ 链接清单。Markdown 交给浏览器中的 markdown-it，代码颜色交给 highlight.js，公式交给 KaTeX，DOT 交给 Graphviz WASM。这一篇说明新边界上的三件事：构建期与运行期各需要什么，第三方包如何离线校验，以及许可如何安排。
+## 一、两种构建
 
-## 一、两种构建，不要混为一谈
-
-需要区分“编译出 `nw`”与“打包阅读器前端 bundle”这两步，它们都属于 `make` 流程，但依赖不同：
+编译 `nw` 与打包阅读器前端 bundle 属于同一套 `make` 流程，依赖各不相同：
 
 | 步骤 | 需要什么 | 缺少时的结果 |
 |---|---|---|
@@ -16,37 +14,35 @@
 | 编译 `$(NW)` | C++17 编译器与标准库 | 链接失败 |
 | `nw weave` / `nw tangle`（运行期） | **什么都不需要**，连 Node 也不用 | `nw` 自带阅读器样式、脚本与全部数据 |
 
-这张表的关键在最后一行：esbuild 和 React、markdown-it、KaTeX 都是制作阅读器外壳时使用的工具；外壳与载荷被打进 `nw` 二进制之后，别人拿走 `nw` 去排版自己的书，不必安装 Node、npm 或任何前端库。
-
-`make deps` 现在只服务于附录 C 的编辑器插件：插件的语法着色依赖安装在 `tangle/editor/node_modules/` 中，与阅读器前端无关，也不再顺带下载 `vendor/katex`。
+阅读器所需的前端资源都打进 `nw` 二进制；拿到 `nw` 去排版自己的书，不必安装 Node、npm 或前端库。`make deps` 服务于附录 C 的编辑器插件：语法着色依赖安装在 `tangle/editor/node_modules/` 中，与阅读器前端无关。
 
 ## 二、为什么把 tarball 和 esbuild 放进仓库
 
-常见做法是把 `package.json` 放在仓库里，构建时运行 `npm install`，再使用 `npx esbuild`。这很方便，但在自举和离线验收上有三个问题：
+常见做法是把 `package.json` 放在仓库里，构建时运行 `npm install`，再使用 `npx esbuild`。这种做法在自举和离线验收上有三个问题：
 
-1. 破点测试和 `crosscheck` 经常在没有 `node_modules` 的临时目录中从零运行，联网执行 `npm install` 既慢，又受网络波动影响；
+1. bootstrap.py 的测试与 `crosscheck` 经常在没有 `node_modules` 的临时目录中从零运行，联网执行 `npm install` 既慢，又受网络波动影响；
 2. `npm install` 每次按锁文件解出的依赖树如果差一个小版本，打出的 bundle 字节就可能不同；
 3. `tangle/` 整个目录被 `.gitignore` 忽略，vendor 放在 `tangle/vendor/` 会随 `make clean` 一起消失。
 
-因此把固定版本的 tarball 存放在仓库根目录的 `vendor/web/packs/`，用 `manifest.json` 记录精确版本、文件名与 sha512。`prepare-web.py` 每次先校验哈希再解包：哈希不符就报错，绝不降级为“先试试能不能用”。`.tgz` 是上游原样发布的文件，连包内自带的 LICENSE 也一并保留；解包目标在 `tangle/build/web/node_modules/`，属于构建中间目录，不参与 `crosscheck` 比较。
+因此把固定版本的 tarball 存放在仓库根目录的 `vendor/web/packs/`，用 `manifest.json` 记录精确版本、文件名与 sha512。`prepare-web.py` 每次先校验哈希再解包，哈希不符就报错并停止。`.tgz` 是上游原样发布的文件，连同包内自带的 LICENSE 一并保留；解包目标在 `tangle/build/web/node_modules/`，属于构建中间目录，不参与 `crosscheck` 比较。
 
-`vendor/web/` 根目录还存放几项不进入 npm 解析链的文件：
+`vendor/web/` 根目录还存放下列不进入 npm 解析链的文件：
 
 - `fonts/`：西文使用 Inter、Newsreader、IBM Plex Mono 的 Latin 子集；中文使用 Noto Serif CJK SC 2.003 的 Regular 和 Bold，以及 [Google Fonts 的 Noto Sans SC](https://github.com/google/fonts/tree/main/ofl/notosanssc) 2.004 可变字体。三份 WOFF2 合计约 4 MB。制作子集时，先把 GB2312 一级区的字节对按 GB2312 解码，得到 3755 个汉字，再并入书稿与界面用字、标点和常用符号，交给 fontTools 裁剪。直接把字节对当作 Unicode 码位会选错字。
-- `graphviz/graphviz.js`：`@hpcc-js/wasm` 包中的 graphviz 单模块（约 830 KB，WASM 已编码内嵌其中，运行时不请求外部 `.wasm` 文件）。整个 `@hpcc-js/wasm` 包解压后有四十多 MB，只取这一个模块就可以去掉其余引擎。阅读器只在正文确实遇到 `dot` / `graphviz` 围栏时才惰性初始化它一次。
+- `graphviz/graphviz.js`：`@hpcc-js/wasm` 包中的 graphviz 单模块（约 830 KB，WASM 已编码内嵌其中，运行时不请求外部 `.wasm` 文件）。整个 `@hpcc-js/wasm` 包解压后有四十多 MB，取这一个模块即可省去其余引擎。阅读器在正文遇到 `dot` / `graphviz` 围栏时惰性初始化它。
 
 ## 三、前端渲染失败时的降级
 
-工具移到了浏览器中，降级原则没有变化：渲染器出现问题时，读者至多失去一些修饰，不能失去内容。
+降级原则：渲染器出现问题时，修饰可以缺失，内容必须完整。
 
-- 遇到不认识的语言（highlight.js 未注册该语言）时，退回转义后的纯文本；
+- 遇到未注册的语言（highlight.js 无对应语法）时，退回转义后的纯文本；
 - 公式语法错误时，`katex.renderToString` 设置 `throwOnError: false`，退回显示原始 TeX 文本，不留下空白；
-- DOT 布局失败时，退回显示 DOT 源码块，并附一句简短提示；
-- 如果阅读器数据 JSON 损坏或脚本未执行，`index.html` 会显示白屏——这是阅读 App 明确的前提：我们不再承诺关闭 JavaScript 后仍可阅读，而是用它换取现代前端技术栈的阅读体验与交互密度。承诺发生变化，就需要明确说明，不能一边依赖脚本，一边在文档中声称无脚本可读。
+- DOT 布局失败时，退回显示 DOT 源码块，并附简短提示；
+- 阅读器数据 JSON 损坏或脚本未执行时，`index.html` 显示白屏：阅读 App 以 JavaScript 为前提，换取前端技术栈的阅读体验与交互密度。这一前提需要写明。
 
 ## 四、许可
 
-- `nw` 二进制现在只链接 C++ 标准库与 libc，不再静态或动态链接采用 GPL-3 的 `source-highlight`。
+- `nw` 二进制链接 C++ 标准库与 libc。
 - React 与 ReactDOM 使用 MIT，`markdown-it` 使用 MIT，`esbuild` 使用 MIT，`highlight.js` 使用 BSD-3-Clause，`KaTeX` 使用 MIT；它们各自的 tarball 中都带有 LICENSE 副本。
 - Inter、Newsreader、IBM Plex Mono 与 Noto CJK（思源宋体/黑体）字体使用 SIL Open Font License 1.1，允许内嵌分发与修改子集，要求修改后不以保留名称宣称原版，并保留许可声明（已放在 `vendor/web/fonts/`，宋体见 `noto-cjk-LICENSE.txt`，黑体见 `noto-sans-sc-LICENSE.txt`）。
 - `@hpcc-js/wasm` 的 graphviz 模块上游许可见 `vendor/web/graphviz/LICENSE.txt`。项目本体沿用 GPL-3.0-or-later；这些宽松许可（MIT/BSD/OFL）与它相容，但仍需保留各自的 LICENSE 文件。

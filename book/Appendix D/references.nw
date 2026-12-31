@@ -1,19 +1,18 @@
 # 原文、工具和旧稿
 
-读这本书时，有三个地方值得亲手翻开。第一个能看到想法最初如何落在纸上，第二个能查清哪些行为由外部工具提供，第三个保存着本项目放弃过的选择。
+书中有三类材料可供查证：原始论文呈现想法的来源，工具文档说明外部行为的依据，仓库历史保留了项目放弃过的选择。
 
 ## 文学编程
 
-Donald E. Knuth, [Literate Programming](https://doi.org/10.1093/comjnl/27.2.97), *The Computer Journal*, 27(2), 1984, pp. 97–111。建议先看素数表的程序如何分段，再回去看作者对次序的讨论。
-
-Norman Ramsey 的 [noweb](https://www.cs.tufts.edu/~nr/noweb/) 把对宿主语言的假设减到很少。比较两套块记法时，试着跟踪同一块如何决定产物路径，能看出 Neoweb 在命名空间和挂载上额外写了哪些信息。
+Donald E. Knuth, [Literate Programming](https://doi.org/10.1093/comjnl/27.2.97), *The Computer Journal*, 27(2), 1984, pp. 97–111。可先对照素数表程序的分段，再读作者对叙述次序的讨论。
+Norman Ramsey 的 [noweb](https://www.cs.tufts.edu/~nr/noweb/) 对宿主语言的假设很少。跟踪同一块如何决定产物路径，可以看出 Neoweb 在命名空间和挂载上补充了哪些信息。
 
 ## 实现所借的工具
 
-- [GitHub Flavored Markdown 规范](https://github.github.com/gfm/) 与 [cmark-gfm](https://github.com/github/cmark-gfm) 决定了散文怎样分成节点。本书只渲染其中一部分。
-- [Graphviz DOT](https://graphviz.org/doc/info/lang.html) 给出书中图形的输入语言。[KaTeX 支持表](https://katex.org/docs/supported) 可查一个 TeX 命令能否在构建时排出来。
+- [GitHub Flavored Markdown 规范](https://github.github.com/gfm/) 与 [cmark-gfm](https://github.com/github/cmark-gfm) 决定散文如何分成节点，本书实现其中一部分。
+- [Graphviz DOT](https://graphviz.org/doc/info/lang.html) 给出书中图形的输入语言。[KaTeX 支持表](https://katex.org/docs/supported) 可查 TeX 命令能否在构建时排出。
 - [VS Code 的语义高亮指南](https://code.visualstudio.com/api/language-extensions/semantic-highlight-guide) 解释了插件交给主题的是哪一级信息。
 
 ## 仓库里的分岔路
 
-在仓库根运行 `git show ae421fd` 和 `git show 4a1e14c`，可以对照 v2 末尾的语法笔记与 v3 的第一份实现。`trace/内涵和价值.md` 保留了对协作的早期设想，`trace/grammar-v3-review.md` 记录了追加顺序等设计问题。读这些材料时，拿当前解析器和测试对读，便能分清哪些选择已经落地，哪些问题仍然开放。
+在仓库根运行 `git show ae421fd` 和 `git show 4a1e14c`，可以对照 v2 末尾的语法笔记与 v3 的早期实现。`trace/内涵和价值.md` 保留了对协作的早期设想，`trace/grammar-v3-review.md` 记录了追加顺序等设计问题。与当前解析器和测试对读，可以分清哪些选择已落地、哪些问题仍开放。

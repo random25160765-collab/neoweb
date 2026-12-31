@@ -1,17 +1,15 @@
 # 块落在哪
 
-一块在页面上首先要回答的问题是：它属于哪个产物？在旧 weave 中，这个问题紧跟着代码着色和卡片 HTML；前端全渲染之后，颜色和卡片交给浏览器，C++ 只保留最确定的事实——每个块挂在哪些产物文件中、产物文件的路径是什么、这块代码按什么语言交给前端高亮。
+每块在页面上需要给出所属产物。颜色和卡片由浏览器渲染；C++ 提供三项信息：块挂在哪些产物文件中、产物文件的路径、交给前端高亮的语言。
+这些信息同时服务于阅读器载荷（`阅读器数据`）与 Markdown 输出（`md 的一页`）。
 
-这一篇只说明这四件小事。它们同时服务于阅读器载荷（`阅读器数据`）和 Markdown 输出（`md 的一页`），都是纯查询，不写入磁盘。
+## 一、从 `top` 遍历目录
 
-## 一、从 `top` 走一遍目录
-
-v2 中块的位置写在 chunk 名里（`<<src/sort.c: merge_sort>>`）。v3 没有这种写法：块不知道自己属于哪个产物，位置只由接线决定。
-
-因此需要遍历一遍目录树：从 `top` 向下，计算每个 `file` 的挂载路径，再查看它的接线接到了哪些块，逐层跟踪到底。跟踪时需要注意一点：引用是复制，同一个块被两个 `file` 接入，就会出现在两个产物中。这不是错误，而是设计；代价在语法篇已经说明，会造成 ODR 违规，需要共享时请使用目标语言自己的 `#include`。
+块的位置由接线决定。
+因此需要从 `top` 向下遍历目录树，计算每个 `file` 的挂载路径，再顺着接线逐层跟到块。引用是复制，同一个块被两个 `file` 接入，就会出现在两个产物中，这会造成 ODR 违规；需要共享时使用目标语言自己的 `#include`。
 
 << 块落在哪 >>= @
-	// 树走一遍：file 键 → 盘上的路径。tangle 铺盘走的是同一棵树，这里为显示再走一遍。
+	// 遍历目录树：file 键 → 文件路径。tangle 写出产物走的是同一棵树，这里为显示再遍历。
 	void walk_paths(const Document& doc, const string& prefix, const DirNode& d,
 	                map<string, string>& out) {
 		for (const Mount& mt : d.mounts) {
@@ -34,8 +32,8 @@ v2 中块的位置写在 chunk 名里（`<<src/sort.c: merge_sort>>`）。v3 没
 		return out;
 	}
 
-	// 一块出现在哪些产物里：顺着接线往下跟。seen 防环——环是 tangle 的错，
-	// 这里只求别转死：页面上少一个标签，不该让整本书渲不出来。
+	// 一块出现在哪些产物里：顺着接线往下跟。seen 用于防环：环由 tangle 检查，
+	// 这里避免死循环，少一个标签不该让整本书无法渲染。
 	void homes_of(const Document& doc, size_t idx, const string& path,
 	              map<size_t, vector<string>>& out, set<size_t>& seen) {
 		if (!seen.insert(idx).second) return;
@@ -55,7 +53,7 @@ v2 中块的位置写在 chunk 名里（`<<src/sort.c: merge_sort>>`）。v3 没
 		map<string, string> paths = file_paths(doc);
 		map<size_t, vector<string>> out;
 		for (const auto& kv : doc.files) {
-			if (!kv.second.touched) continue;   // 挂载了没写内容：没有产物可指
+			if (!kv.second.touched) continue;   // 挂载了没写内容，没有对应产物
 			auto p = paths.find(kv.first);
 			if (p == paths.end()) continue;
 			string path = p->second;
@@ -77,6 +75,5 @@ v2 中块的位置写在 chunk 名里（`<<src/sort.c: merge_sort>>`）。v3 没
 	}
 ~@
 
-`catch` 为空，这是这里唯一允许的做法：名字是否正确属于 tangle 的职责。weave 遇到错误名字时，正确的反应是该项少一个标签，而不是整份数据无法导出；导出器不应代替检查器报错，也不应因为检查器没有报告而失败。
-
-`lang_of` 从产物路径推导语言后缀（`tangle/parse.cpp` 得到 `cpp`），前端 highlight.js 直接按这个后缀查找语言包，找不到就退回纯文本，不会让着色失败阻断正文显示。
+`catch` 留空：名字是否正确由 tangle 检查。weave 遇到错误名字时忽略该实例，页面上少一个标签，其余数据照常导出。
+`lang_of` 从产物路径推导语言后缀（`tangle/parse.cpp` 得到 `cpp`），前端 highlight.js 按这个后缀查找语言包，找不到就退回纯文本。

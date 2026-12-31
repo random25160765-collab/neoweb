@@ -1,12 +1,11 @@
 # 原稿切片
 
-tangle 的产物交给编译器，weave 的产物交给读者。早先 weave 在 C++ 中就把散文排成 HTML、给代码着色、调用外部进程绘制公式和图，生成一组互相链接的静态页面。这样做的好处是关闭浏览器脚本后仍可阅读；代价是阅读界面被限定为文档打印件——卡片想按视图折叠、切换阅读预设、在阅读与结构图之间连续切换，都必须在拼接字符串时提前决定。
-
-这一版调整了分工：weave 导出数据，浏览器中的阅读器负责排版。Markdown、代码着色、公式、点阵图和卡片状态都由前端使用现代前端工具完成；C++ 只做它最擅长的事——按原稿行号把每篇切开，连同块、知识、接线、关系、测试记录一起序列化为一份 JSON，再把编译进二进制的阅读器样式与脚本打包成一个自包含的 `index.html`。
+tangle 的产物交给编译器，weave 提供阅读器所需的切片数据。散文排版、代码着色、公式和图由浏览器完成；卡片按视图折叠、切换阅读预设、在阅读与结构图之间切换，都在前端处理。
+weave 导出数据，浏览器中的阅读器负责排版：Markdown、代码着色、公式、点阵图和卡片状态都由前端完成。C++ 按原稿行号把每篇切开，连同块、知识、接线、关系、测试记录序列化为 JSON，再把编译进二进制的样式与脚本打包成自包含的 `index.html`。
 
 ## 一、接线
 
-`weave.cpp` 只保留两部分：匿名命名空间中的内部辅助函数（切片、块归属、身份、Markdown 导出与阅读器数据），以及匿名空间之外的四个公开入口（`build_book`、`weave_md`、`weave`）。清单把内部块全部排在 `匿名收尾` 之前，公开块排在它之后，链接属性因此一次确定，不靠前置声明补齐。
+`weave.cpp` 分为两部分：匿名命名空间中的内部辅助函数（切片、块归属、身份、Markdown 导出与阅读器数据），以及匿名空间之外的公开入口（`build_book`、`weave_md`、`weave`）。清单把内部块排在 `匿名收尾` 之前，公开块排在它之后，链接属性因此一次确定。
 
 file<cpp> weave @
 	<< weave 的头 >>
@@ -27,7 +26,7 @@ file<cpp> weave @
 
 ## 二、头
 
-阅读器的样式与脚本由构建链中的 esbuild 打包为 `app.css` / `app.js`，再经 `embed.py` 写成 `reader.hpp` 中的 `STYLE`、`SCRIPT`。C++ 只需要标准库和这组字节，`nw.hpp` 保持不依赖第三方库。
+阅读器的样式与脚本由 esbuild 打包为 `app.css` / `app.js`，再经 `embed.py` 写成 `reader.hpp` 中的 `STYLE`、`SCRIPT`。C++ 使用标准库和这组字节，`nw.hpp` 不依赖第三方库。
 
 << weave 的头 >>= @
 	#include "nw.hpp"
@@ -42,15 +41,16 @@ file<cpp> weave @
 
 ## 三、按原稿切片：散文与四种片
 
-`Document` 中没有散文，这是有意设计：散文是原文的形态，AST 只应包含结构。把散文复制进 AST，等于为同一段话保存两份底稿；解析器中改一个字，渲染结果就会出现另一个版本。
+`Document` 中没有散文：散文保持原文的形态，AST 包含结构。把散文复制进 AST 会留下两份底稿，解析器中改一个字，渲染结果就会出现另一个版本。
+weave 通过 `line` 与 `end_line` 知道每块延伸到哪一行；切片时重新读取源文件，跳过块区，其余行按原顺序组成散文段。
+note（含 Callout）也作为片放回原位，正文行号记录在 `body_begin` 与 `body_end` 中，提取时调用 `note_body` 从原稿按行号切出。
 
-weave 只需要知道每一块延伸到哪一行。`line` 与 `end_line` 正是这两个端点；切片时重新读取源文件，跳过块区，其余行按原顺序组成散文段。note（含 Callout）也作为一种片放回原位，但它的正文行号单独记录在 `body_begin` 与 `body_end` 中：提取正文时调用 `note_body` 按行号从原稿切出，不依赖 AST 中保存文本副本。连写糖 `~@ -> << x >>= @` 使前一条 note 的结束行等于后一个 chunk 的起始行，因此切片使用排好序的区间与已覆盖水位线，而不是从起始行到块的映射表。
-
-需要放回的片有四种：`Prose`（散文原行）、`Chunk`（一块实现）、`Wire`（一次 `file`/`dir`/`book`/`part` 接线或清单）、`Note`（一张知识块）。顺序就是原文顺序——阅读器不重排，重排由作者在源稿中完成。四种片交给前端时各自带有原稿行号，读者从正文跳回源码不会错位。
+连写糖 `~@ -> << x >>= @` 使前一条 note 的结束行等于后一个 chunk 的起始行，因此切片使用排好序的区间与已覆盖水位线。
+放回的片有四种：`Prose`（散文原行）、`Chunk`（块实现）、`Wire`（`file`/`dir`/`book`/`part` 接线或清单）、`Note`（知识块）。顺序与原文一致，每种片交给前端时都带有原稿行号，便于从正文跳回源码。
 
 << 读原篇 >>= @
-	// 一篇源被切成一段一段：散文段、一块实现、一次接线，或一条知识块。
-	// 顺序就是原文顺序——weave 不重排，重排是作者在源里已经做过的事。
+	// 源篇切成散文段、块实现、接线或知识块。
+	// 顺序与原文一致。
 	struct Piece {
 		enum Kind { Prose, Chunk, Wire, Note } kind = Prose;
 		size_t idx = 0;          // Chunk：chunks 下标；Note：notes 下标
@@ -62,9 +62,9 @@ weave 只需要知道每一块延伸到哪一行。`line` 与 `end_line` 正是�
 		vector<string> lines;    // Prose / Wire：原文行；Note：正文行（Callout 已剥 >）
 	};
 
-	// 按行读源：块挖出来，其余攒成散文段。
+	// 按行读源：块单独取出，其余合成散文段。
 	// 连写糖 `~@ -> << x >>= @` 会让 note 的结束行等于 chunk 的起始行，
-	// 所以不能再用 map<起始行, 块> 逐个跳：改成排好序的区间 + last_covered 水位线。
+	// 因此用排好序的区间与 last_covered 水位线替代 map<起始行, 块>。
 	vector<Piece> read_source(const Document& doc, const string& src) {
 		vector<string> lines = split_lines(read_file(src));
 		int total = static_cast<int>(lines.size());
@@ -128,7 +128,7 @@ weave 只需要知道每一块延伸到哪一行。`line` 与 `end_line` 正是�
 ~@
 
 << 按来源剪开书页 >>= @
-	// 一个对象可能有几段（`+=` 每一次都开一段），所以走 spans 而不是一对行号。
+	// 一个对象可能有几段（`+=` 每次开一段），因此使用 spans。
 	auto splice = [&](const string& key, bool is_dir, bool is_list, const vector<Span>& spans) {
 		for (const Span& sp : spans) {
 			if (sp.file != src || sp.end < sp.begin) continue;
@@ -150,7 +150,7 @@ weave 只需要知道每一块延伸到哪一行。`line` 与 `end_line` 正是�
 		const DirNode& d = kv.second;
 		splice(kv.first, true, false, d.spans);
 	}
-	// 书与部也是接线的一种：它们的体是清单，既不是散文也不是实现，is_list 标出这一点。
+	// 书与部的体是清单，用 is_list 标记。
 	for (const auto& kv : doc.parts) {
 		const PartDef& p = kv.second;
 		splice(string(), false, true, p.spans);
@@ -159,19 +159,17 @@ weave 只需要知道每一块延伸到哪一行。`line` 与 `end_line` 正是�
 	splice(string(), false, true, doc.scope_marks);
 ~@
 
-有五处需要说明。
+- 散文段保留空行，Markdown 依赖空行分段、收束表格、识别列表。
+- `Document` 包含全书所有篇的块、file 与 dir，按 `src_file` 过滤出本篇章的块。
+- `end_line` 为 0 表示该块没有闭合，解析器本应报错；走到这里时丢弃块头那一行，避免吞掉整篇。
+- Wire 片段保存接线的整段原文，包括 `file<hpp> nw @` 与 `~@`，让读者看到产物从哪一行开始接线。
+- `+=` 之后对象可能有多个体，文件、目录、部、书都记录 `spans`，每段单独放回原位。只记录最后一对行号会把前面几段误当成散文，其中 `file<c> x;` 这类行按 Markdown 渲染会出错。
 
-- 散文段保留空行。Markdown 依赖空行分段、收束表格、识别列表；如果先删除空行再渲染，段落会连在一起。
-- 只收录本篇章的块。同一个 `Document` 包含全书所有篇的块、所有 file 与 dir，按 `src_file` 过滤后，其他篇章的内容不会出现在这里。
-- 缺少结束行时不跳过。`end_line` 为 0 表示该块没有闭合，解析器本应报错；如果确实走到这里，就退化为只丢弃块头那一行，至少不会吞掉整篇。
-- 接线块连同开头和结尾一起收录。`file<hpp> nw @` 与 `~@` 都要保留在数据中，读者需要看到这个产物从哪一行开始接线；因此 Wire 片段保存整段原文。
-- `+=` 的每一段都要单独放回原位。一个对象在 `+=` 之后可能有多个体，只记录最后一对行号会把前面几段误当成散文；那几段里包含 `file<c> x;` 这类行，按 Markdown 渲染会出问题。因此文件、目录、部、书都记录 `spans`，每段一个。
-
-散文段的 `first` 就是它的第一行源行号；前端使用 markdown-it 渲染每个块级节点时，把 `token.map[0]` 加上这个值，就得到 `p-<源行号>` 的段落锚点，不再需要 C++ 在 HTML 中插入锚标签。
+散文段的 `first` 是其首行源行号。前端用 markdown-it 渲染块级节点时，把 `token.map[0]` 加上这个值，得到 `p-<源行号>` 的段落锚点。
 
 ## 四、收尾
 
-`weave 的尾` 只负责关闭 `nw` 命名空间；关闭匿名命名空间的 `匿名收尾` 块由后面《阅读器数据》一篇定义，紧接在公开入口之前展开。
+`weave 的尾` 关闭 `nw` 命名空间；关闭匿名命名空间的 `匿名收尾` 块由《阅读器数据》定义，紧接在公开入口之前展开。
 
 << weave 的尾 >>= @
 	}  // namespace nw

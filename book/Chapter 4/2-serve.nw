@@ -1,10 +1,10 @@
 # 预览
 
-`weave` 写出磁盘后，产物是一个 `index.html`：样式、脚本和数据都包含其中，链接使用 hash 路由（`index.html#/read/…`），双击以 `file://` 打开或断网时都可阅读。`serve` 的主要用途是预览和改稿热更新。
+`weave` 写出 `index.html`：样式、脚本和数据都包含其中，链接使用 hash 路由（`index.html#/read/…`），断网时也可阅读。`serve` 用于预览和改稿热更新。
+hash 地址就能在书库、阅读、源码、结构和图谱之间切换，不刷新整页也不丢失状态。`watch` 每半秒检查源文件变化，在临时目录中重新渲染并替换 `index.html`；浏览器需要获知新版本，因此 `serve` 提供轻量路由 `GET /__version`，返回 `index.html` 的修改时间戳和字节数。
 
-一条 hash 地址就能在书库、阅读、源码、结构和图谱之间切换，不会整页刷新或丢失状态。`watch` 每半秒检查一次源文件变化，在临时目录中重新渲染并原子替换 `index.html`；此时浏览器需要知道磁盘上已经出现新版本，因此 `serve` 额外提供一条轻量路由 `GET /__version`：只返回 `index.html` 的修改时间戳和字节数，总共几十个字节。阅读器在 HTTP 下每秒询问一次，发现版本变化后才重新拉取页面、解析数据并原地替换 React 状态，页签和滚动位置都会保留。直接双击以 `file://` 打开时，浏览器不会轮询。
-
-因此 `serve` 很薄：它把一个目录提供到回环地址上，只接受 GET 请求。除了 `/__version` 这个探针，它不修改任何文件内容，也不是部署服务器。重新渲染不在 `serve` 中，而由 `watch` 通过空闲钩子（`on_idle`）完成；`serve` 只负责发送磁盘上当前的内容，并保证浏览器拿到的是刚写出的版本，而不是缓存中的旧版本。
+阅读器在 HTTP 下每秒询问一次，发现变化后重新拉取页面、解析数据并替换 React 状态，页签和滚动位置保持。
+`serve` 把目录提供到回环地址上，接受 GET 请求。重新渲染由 `watch` 通过空闲钩子（`on_idle`）完成；`serve` 发送磁盘上当前的内容，并保证浏览器拿到刚写出的版本。
 
 ## 一、接线
 
@@ -21,12 +21,12 @@ file<cpp> serve @
 
 ## 二、头
 
-套接字只在这一篇出现，理由与不使用 HTTP 库相同：依赖的范围决定了需要理解的范围，其他产物不需要知道这本书如何被提供出去。
+套接字集中在本模块，与不使用 HTTP 库的理由相同：依赖的范围决定了需要理解的范围，其他产物不需要知道这本书如何被提供出去。
 
 << serve 的头 >>= @
 	#include "nw.hpp"
 
-	// 套接字只在这一篇出现：别的产物不需要知道这本书是怎么被摆出去的。
+	// 套接字集中在本模块：其他产物不需要知道这本书如何被提供出去。
 	#include <chrono>
 	#include <netinet/in.h>
 	#include <poll.h>
@@ -41,21 +41,21 @@ file<cpp> serve @
 	namespace nw {
 	namespace {
 
-	// 一次请求只要三样：方法、路径、协议版本。其余的头一律不看。
+	// 一次请求取三样：方法、路径、协议版本，其余的头不读取。
 	struct Request {
 		string method;
 		string path;
 	};
 ~@
 
-`<unistd.h>` 提供 `read` / `write` / `close`，`<sys/socket.h>` 提供 `socket` / `bind` / `listen` / `accept`；一台静态服务器需要的系统调用就是这些。引入 HTTP 库会带来本节用不到的功能（keep-alive、分块、压缩、范围请求），代价是构建环境多一个依赖。
+`<unistd.h>` 提供 `read` / `write` / `close`，`<sys/socket.h>` 提供 `socket` / `bind` / `listen` / `accept`，覆盖了静态服务器所需的系统调用。引入 HTTP 库会增加本节用不到的功能（keep-alive、分块、压缩、范围请求）和构建依赖。
 
 ## 三、一次请求
 
-浏览器发来的第一行是 `GET /1-types.html HTTP/1.1`。这一行之后的头信息属于通信双方，与这本书无关：没有表单、cookie 或认证，也就没有需要读取的头。
+浏览器发来的第一行是 `GET /1-types.html HTTP/1.1`，后续的头信息与这本书无关：没有表单、cookie 或认证需要读取。
 
 << 一次请求 >>= @
-	// 只读第一行。8 KB 还没换行就不是浏览器：那时断掉连接比读进内存更安全。
+	// 读取第一行。8 KB 内没有换行就断开连接，避免继续读入内存。
 	bool read_request(int fd, Request& r) {
 		string buf;
 		char tmp[1024];
@@ -72,13 +72,13 @@ file<cpp> serve @
 	}
 ~@
 
-三个判断各有代价，但都可以承受：
+三个判断各自的取舍：
 
-- 分多次读取。一次 `read` 拿到的不一定是一整行：TCP 只保证字节顺序，不保证边界，因此需要循环读取，直到出现 `\r\n`。
-- 不实现 keep-alive。响应中写 `Connection: close`，一次连接处理一次请求。没有连接复用，也就没有跨请求状态和跨请求的问题。
-- 协议版本只检查前缀。`HTTP/1.0` 与 `HTTP/1.1` 在这一层没有区别，差异都在这里不发送的几个头中。
+- 分多次读取。一次 `read` 拿到的不一定是一整行：TCP 保证字节顺序而不保证边界，因此循环读取直到出现 `\r\n`。
+- 响应中写 `Connection: close`，一次连接处理一次请求，没有连接复用与跨请求状态。
+- 协议版本检查 `HTTP/` 前缀，`HTTP/1.0` 与 `HTTP/1.1` 在这一层的处理相同，差异体现在这里不发送的头中。
 
-## 四、URL 到盘上的路径
+## 四、URL 到文件路径
 
 << 路径 >>= @
 	string unquote(const string& s) {
@@ -121,7 +121,7 @@ file<cpp> serve @
 		return out;
 	}
 
-	// URL → 盘上的路径。先去掉查询串并做百分号解码，再挡住 `..`。
+	// URL → 文件路径。先去掉查询串并做百分号解码，再挡住 `..`。
 	string path_of(const string& root, const string& url) {
 		string p = url;
 		size_t q = p.find('?');
@@ -147,15 +147,14 @@ file<cpp> serve @
 	}
 ~@
 
-`..` 一律拒绝，而且是在百分号解码之后检查：`%2e%2e` 也无法绕过。这一层不是权限系统，服务绑在回环地址上，本来只有本机可以访问；它防止的是编写错误：如果一份稿子把 `href` 写成 `../../etc/passwd`，浏览器应该得到 404，而不是真的读出并发送那个文件。判断依据是这类路径永远不应出现在书的链接中，因此不需要先解析再判断，出现就拒绝。
+`..` 在百分号解码之后检查，发现即拒绝，`%2e%2e` 同样被挡住。这一层用于防止编写错误：稿子若把 `href` 写成 `../../etc/passwd`，浏览器得到 404，不会读出并发送该文件。这类路径不应出现在书的链接中，因此不必先解析再判断。
 
-`unquote` 同时拒绝解码产生的 NUL 字节：C 字符串到 `\0` 为止，如果不拦截，`/a.html%00.nw` 这类路径会造成“检查的是一串，打开的却是另一串”。目录页向外写链接时使用配对的 `url_quote`，中文名和带空格的名字都能正常打开。
-
-`charset=utf-8` 写在 `text/*` 上不是多余要求：如果不写，浏览器会按系统区域设置猜测，中文页面在英文系统中可能显示成方块。
+`unquote` 拒绝解码产生的 NUL 字节：C 字符串到 `\0` 为止，不拦截时 `/a.html%00.nw` 会造成检查的路径与打开的路径不一致。目录页写链接时用配对的 `url_quote`，中文名和带空格的名字都能正常打开。
+`text/*` 响应带上 `charset=utf-8`：不写时浏览器按系统区域设置猜测，中文页面在英文系统中可能显示成方块。
 
 ## 五、缺少 `index.html` 时的目录页
 
-手头的一批 HTML 不一定有 `index.html`：可能只导出了几页，尚未编写目录页。此时访问 `/` 如果只返回 404，人会以为服务启动错了。因此根路径（或 `/index.html`）在磁盘上找不到文件时，返回一个列出当前目录中 `.html` 文件的小页面；以后真的放入 `index.html` 时，它会自然优先，这个备用页面不再出现。
+输出目录可能没有 `index.html`。根路径（或 `/index.html`）找不到文件时，返回列出当前目录中 `.html` 文件的页面；之后放入 `index.html` 时，它自然优先。
 
 << 预览目录页 >>= @
 	string html_escape(const string& s) {
@@ -198,9 +197,8 @@ file<cpp> serve @
 	}
 ~@
 
-遍历目录使用带 `error_code` 的重载和手动 `increment(ec)`，不使用范围 for：范围 for 内部的 `++it` 在文件被并发删除时会抛出异常，而一个备用索引页不应因为“枚举到一半少了一个文件”而中断整个请求。
-
-为什么不直接使用 `python3 -m http.server`？除了它带有 `Last-Modified`、支持条件请求，导致重建后刷新仍可能看到旧页面之外，它的行为也不随这本书调整。这里的 `serve` 只有一百多行，下一节会把“刷新始终拿到新页面”写进响应头。
+遍历目录使用带 `error_code` 的重载和手动 `increment(ec)`：范围 for 内部的 `++it` 在文件被并发删除时会抛出异常，中断整个请求。
+`python3 -m http.server` 带有 `Last-Modified` 并支持条件请求，重建后刷新仍可能看到旧页面，且行为不随这本书调整。这里的 `serve` 在响应头中禁止缓存，保证刷新拿到新页面。
 
 ## 六、一次回应
 
@@ -212,7 +210,7 @@ file<cpp> serve @
 		return "Internal Server Error";
 	}
 
-	// write 可能只写一半：循环到写完。丢掉返回值是这类服务器最常见的 bug。
+	// write 可能只写一半：循环到写完。忽略返回值会造成写入不完整。
 	bool send_all(int fd, const string& data) {
 		size_t off = 0;
 		while (off < data.size()) {
@@ -223,7 +221,7 @@ file<cpp> serve @
 		return true;
 	}
 
-	// 状态行 + 头 + 空行 + 正文。不发 Date、不发 Server、不发 Last-Modified。
+	// 状态行 + 头 + 空行 + 正文，不发送 Date、Server、Last-Modified。
 	void respond(int fd, int code, const string& type, const string& body) {
 		std::ostringstream head;
 		head << "HTTP/1.1 " << code << ' ' << reason_of(code) << "\r\n"
@@ -235,9 +233,8 @@ file<cpp> serve @
 	}
 ~@
 
-`Content-Length` 是必需的，而且必须按字节计算。`body.size()` 返回字节数而不是字符数；中文页面中一个“页”字占三个字节，按字符数计算会让浏览器认为正文被截断，从而一直等待。表现是页面白屏，服务器日志却一切正常。
-
-`Cache-Control: no-store` 是开发预览的关键条目，而且连 `Last-Modified` 也不发送。v2 到 v3 之间遗漏的正是它：每次重新渲染都会覆盖同名文件，如果浏览器使用启发式缓存或条件请求返回旧副本，刷新后看到的仍是修改前的页面，读者会对着新源码寻找旧问题。`no-store` 让浏览器根本不保存这一页，每次刷新都获取磁盘上的新字节。这条头对纯静态 `serve` 和自动重新渲染的 `watch` 同时生效。
+`Content-Length` 按字节计算：`body.size()` 返回字节数，中文页面中“页”字占三个字节。按字符数计算会让浏览器认为正文被截断并一直等待，表现为页面白屏，而服务器日志没有异常。
+响应发送 `Cache-Control: no-store`，也不发送 `Last-Modified`。重新渲染会覆盖同名文件；若浏览器使用启发式缓存或条件请求返回旧副本，刷新后看到的仍是修改前的页面。`no-store` 让浏览器每次刷新都获取磁盘上的新内容，这条头对 `serve` 与 `watch` 同时生效。
 
 ## 七、一次会话
 
@@ -280,22 +277,21 @@ file<cpp> serve @
 			code = 500;
 			body = "读不出来：" + path + "\n";
 		}
-		// 一行一条，立刻刷出去：日志重定向到文件时 std::cout 是全缓冲的，
-		// 不刷就只在退出时一次性出现——而这条服务是"退出时才看日志"用不上的东西。
+		// 一行一条，立即输出：日志重定向到文件时 std::cout 是全缓冲的，
+		// 不及时刷新就只在退出时一次性出现。
 		std::cout << r.method << ' ' << r.path << ' ' << code << '\n' << std::flush;
 		respond(fd, code, type, body);
 	}
 ~@
 
-`read_file` 抛出的是 `Error`（它是独立结构体，不继承 `std::exception`），而 `is_regular_file` 这类文件系统调用抛出的是 `std::filesystem_error`，因此两类都要捕获：一个损坏的符号链接不应让整个服务器退出。这与服务端软件中“捕获一切”的坏习惯不同，这里的边界是本次请求，一次会话的失败不影响下一次。
-
-请求日志记录状态码，不记录耗时。耗时统计需要采样和基线；这里的读者是一个人，他只需要知道点击的页面是否找到。
+`read_file` 抛出 `Error`（独立结构体，不继承 `std::exception`），`is_regular_file` 等文件系统调用抛出 `std::filesystem_error`，因此两类都要捕获，避免损坏的符号链接终止进程。捕获范围限于本次请求，一次会话的失败不影响下一次。
+请求日志记录状态码。耗时统计需要采样和基线，而这里关心的是页面是否找到。
 
 ## 八、循环
 
 << 循环 >>= @
-	// 串行处理本机预览：有请求就接；每过 500ms 调一次 on_idle（watch 用它看源有没有变）。
-	// poll 只等监听 socket，连接内的读写另有 1 秒超时，不会无限卡住。
+	// 串行处理本机预览：有请求就接；每过 500ms 调用 on_idle（watch 用它检查源文件变化）。
+	// poll 等待监听 socket，连接内的读写另有 1 秒超时，避免无限阻塞。
 	void loop_forever(int fd, const string& root, void (*on_idle)()) {
 		auto last_idle = std::chrono::steady_clock::now();
 		for (;;) {
@@ -307,15 +303,15 @@ file<cpp> serve @
 			}
 			if (r > 0 && (p.revents & POLLIN)) {
 				int c = ::accept(fd, nullptr, nullptr);
-				if (c < 0) continue;   // EINTR：跳过这一次，不结束服务
+				if (c < 0) continue;   // EINTR：跳过本次
 				timeval timeout{1, 0};
 				::setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 				::setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
 				handle(c, root);
 				::close(c);
 			}
-			// 放在循环末尾按真实间隔判断，而不是只在 poll 超时（r == 0）时调：
-			// 浏览器若每几十毫秒刷一次，poll 永远等不满 500ms，只认超时会让重渲染永远轮不上。
+			// 在循环末尾按实际间隔判断：
+			// 浏览器若每几十毫秒请求一次，poll 等不满 500ms，只认超时会让重渲染无法进行。
 			auto now = std::chrono::steady_clock::now();
 			if (on_idle && now - last_idle >= std::chrono::milliseconds(500)) {
 				last_idle = now;
@@ -325,13 +321,11 @@ file<cpp> serve @
 	}
 ~@
 
-这里把纯阻塞的 `accept` 换成 `poll` 加 500ms 超时，是为了给 `watch` 留一个入口：即使没有人点击页面，也能醒来检查源文件。纯 `serve` 传入的 `on_idle` 是空指针，每次循环只多一次时钟比较，行为与原来的静态服务完全相同。
+循环使用 `poll` 加 500ms 超时，给 `watch` 留出空闲入口：即使没有请求，也能醒来检查源文件。不使用 `watch` 时 `on_idle` 是空指针，每次循环多一次时钟比较。
+`on_idle` 按“距上次检查已超过 500ms”触发，放在循环末尾：若只在 `poll` 超时（`r == 0`）时触发，请求越频繁，`poll` 越不会超时，`watch` 就越难重新渲染。按时间触发后，无论请求稀疏或密集，都每半秒检查一次源文件。
 
-`on_idle` 的触发条件写成“距上次检查已超过 500ms”，放在循环末尾，而不是塞进 `if (r == 0)`：最初只把 `poll` 超时视为触发，结果测试“轮询 HTTP 直到新页面出现”会一直等到超时——客户端请求越频繁，`poll` 越不会超时，`watch` 反而永远不会重新渲染。计时到达就触发，请求稀疏时最多等半秒，请求密集时也照样每半秒检查一次源文件。
-
-使用 `poll` 而不是 `inotify`，也不另起后台线程：这样“提供服务”和“检查源文件”是同一个循环中先后执行的两件事，重新渲染只在两次请求之间发生，不会出现改到一半时被并发请求读到半页新、半页旧的文件，退出也只需要处理信号这一处。
-
-单线程的代价也需要说明：一个客户端缓慢发送请求会阻塞后面的客户端。因此连接内的阻塞读写各等待一秒，超时便结束这次会话。
+这里用 `poll` 加单线程循环处理服务与源文件检查：“提供服务”和“检查源文件”在同一循环中先后执行，重新渲染发生在两次请求之间，并发请求不会读到半页新、半页旧的文件，退出时处理信号即可。
+单线程的代价是缓慢的客户端会阻塞后面的请求，因此连接内的阻塞读写各等待一秒，超时即结束会话。
 
 ## 九、本体
 
@@ -344,7 +338,7 @@ file<cpp> serve @
 		if (!std::filesystem::is_directory(root))
 			throw Error("nw", 0, "没有这个目录：" + root);
 
-		// 对端先断开时 write 会触发 SIGPIPE：默认动作是杀进程，这里改成忽略。
+		// 对端先断开时 write 会触发 SIGPIPE：默认动作是终止进程，这里改为忽略。
 		std::signal(SIGPIPE, SIG_IGN);
 
 		int fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -372,14 +366,13 @@ file<cpp> serve @
 
 		std::cout << "http://localhost:" << port << "/ （根目录 " << root << "，Ctrl-C 结束）\n" << std::flush;
 		loop_forever(fd, root, on_idle);
-		return 0;   // 到不了：上面那个循环只有信号能结束它
+		return 0;   // 循环仅由信号结束
 	}
 
 	}  // namespace nw
 ~@
 
-`SO_REUSEADDR` 是为了便于重启：上次按 Ctrl-C 之后，端口会处于 `TIME_WAIT` 几十秒；如果没有这个选项，读者会看到“端口绑不上”，然后以为工具坏了。端口确实被其他进程占用时，错误信息会同时印出端口号和对应的 `fuser -k` 命令——只说 `Address already in use`，人还需要自己查找占用者。
+`SO_REUSEADDR` 便于重启：按 Ctrl-C 结束后端口会处于 `TIME_WAIT` 几十秒，缺少这个选项会导致绑定失败。端口被其他进程占用时，错误信息同时印出端口号和 `fuser -k` 命令，省去手动查找占用者。
 
-绑定 `INADDR_LOOPBACK` 而不是 `INADDR_ANY` 是安全默认值：`INADDR_ANY` 会把整台机器的网卡都暴露出去，而预览只需要自己查看。若要让同一局域网中的其他人也能访问，应主动修改，而不应由默认值替人决定。
-
-地址由 `serve` 打印，而不是由调用方打印：只有这里知道 `bind` 是否成功。打印的是 `http://localhost:端口/`（监听仍绑在回环地址 `127.0.0.1` 上），复制到浏览器地址栏即可打开。
+默认绑定 `INADDR_LOOPBACK`，避免 `INADDR_ANY` 暴露所有网卡。需要让局域网内其他机器访问时，再主动修改监听地址。
+地址由 `serve` 打印：只有这里知道 `bind` 是否成功。输出 `http://localhost:端口/`（监听绑在 `127.0.0.1`），复制到浏览器地址栏即可打开。

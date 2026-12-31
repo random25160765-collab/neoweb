@@ -1,14 +1,12 @@
-# 第二个出口：Markdown
+# Markdown 导出
 
-同一份源除了排进阅读器 App，还需要能导出文字版：交给其他编辑器、放进 issue，或交由不想打开浏览器的评审者阅读。v2 有这条路径，v3 重写时丢失了，这一篇将它接回来。
+同一份源还需要导出文字版：交给其他编辑器、放进 issue，或供不使用浏览器的评审者阅读。
+导出过程独立于阅读器前端：散文照原文复制，块与接线展开为围栏，知识块用引用段保留标题、字段和正文，块后列出关联对象与出处。公式排版、代码着色、点阵图在这条路径中保留源稿原文，读者读到的是作者写下的内容。
 
-它不依赖阅读器前端：散文照原文复制，块展开为围栏，接线也展开为围栏，知识块用引用段保留标题、字段和正文，块后列出关联对象与出处。阅读器中由浏览器现场完成的公式排版、代码着色、点阵图，在这条输出路径中仍是源稿原文——拿到这份 Markdown 的人需要读到作者写下的内容。
+## 一、按书的目录布局
 
-## 一、布局：镜像书，不镜像站点
-
-阅读器 App 把所有篇放在同一个 `index.html` 中，通过 hash 路由切换篇目；Markdown 版把书的目录原样搬过来，例如 `Chapter 3/1-types.md`、`Chapter 5/2-render.md`，每篇一个文件。
-
-这样一眼能看出文件属于哪一章，也便于整章整体搬走。路径来自源路径：去掉开头的 `book/`，后缀改为 `.md`，其余部分保持不变。
+阅读器 App 把所有篇放在同一个 `index.html` 中，通过 hash 路由切换篇目；Markdown 版按书的目录输出，例如 `Chapter 3/1-types.md`、`Chapter 5/2-render.md`，每篇一个文件。
+路径由源路径去掉开头的 `book/`、把后缀改为 `.md` 得到，章节归属与目录层级因此保留。
 
 << md 的路 >>= @
 	// 路径里的目录部分：`Chapter 3/1-types.md` → `Chapter 3`。镜像目录按它建。
@@ -17,7 +15,7 @@
 		return slash == string::npos ? string() : path.substr(0, slash);
 	}
 
-	// 源路径 → markdown 相对路径：剥掉开头的 book/，.nw 换成 .md。
+	// 源路径 → markdown 相对路径：去掉开头的 book/，.nw 换成 .md。
 	string md_path(const string& src) {
 		string p = src;
 		if (has_prefix(p, "book/")) p = p.substr(5);
@@ -44,7 +42,7 @@
 		return out;
 	}
 
-	// 相对链接：逐段对齐公共前缀，from 这边多出的每段退一级，to 的剩余段顺路下去。
+	// 相对链接：逐段对齐公共前缀，from 多出的每段退一级，to 的剩余段依次接上。
 	string md_rel(const string& from_dir, const string& to) {
 		vector<string> a = path_parts(from_dir);
 		vector<string> b = path_parts(to);
@@ -57,15 +55,12 @@
 	}
 ~@
 
-## 二、一篇 markdown
+## 二、单篇 Markdown
 
-一篇 Markdown 由散文原文、块围栏和页脚的上一页/下一页导航组成。
-
-块的第一行写成 `#### << 名字 >>`：没有这一行，读者只会看到一段代码，不知道它在源稿中叫什么；而名字是这份文档中唯一可以跨文件对齐的坐标。
-
-围栏的语言标记直接从 `chunk_homes` 查询产物路径，再交给 `lang_of`：`tangle/parse.cpp` 得到 `cpp`。以前这一步借用页面渲染的 `Ctx`，前端全渲染之后 `Ctx` 已经移除，Markdown 导出自行查一次表即可，两个输出不互相牵连。
-
-`note_cites` 同理：从 `doc.cites` 中筛出指向 note 的引用，按下标归组，几行循环就够了，不必生成一张全书的页面地址表。
+每篇 Markdown 由散文原文、块围栏和页脚的上下篇导航组成。
+块的第一行写成 `#### << 名字 >>`，给出它在源稿中的名称；名字是这份文档中跨文件对齐的坐标。
+围栏的语言标记从 `chunk_homes` 查询产物路径，再交给 `lang_of`：`tangle/parse.cpp` 得到 `cpp`。Markdown 导出自行查表，与阅读器输出各自独立。
+`note_cites` 从 `doc.cites` 中筛出指向 note 的引用，按下标归组。
 
 << md 的一页 >>= @
 	string md_page(const Document& doc, const Book& book, const string& src) {
@@ -95,12 +90,12 @@
 				}
 				out << "`````\n\n";
 			} else if (p.kind == Piece::Wire) {
-				// 接线在 markdown 里没有第二种身份：它就是一段要给人看的原文。
+				// 接线在 markdown 里按原文展示。
 				out << "`````text\n";
 				for (const string& l : p.lines) out << l << "\n";
 				out << "`````\n\n";
 			} else if (p.kind == Piece::Note) {
-				// 知识块在 markdown 里同样只呈现一次正文：引用块包住正文，下面列出实现关联与反查位置。
+				// 知识块在 markdown 里用引用块包住正文，下面列出实现关联与反查位置。
 				const Note& n = doc.notes[p.idx];
 				string label = n.type;
 				auto v = doc.vocab.find(n.type);
@@ -143,7 +138,7 @@
 				out << "\n";
 			}
 		}
-		// 页脚：markdown 没有左栏，只有这一条。头尾各自留空，不画灰按钮。
+		// 页脚：markdown 的导航放在这里，头尾留空。
 		string line;
 		for (size_t i = 0; i < book.order.size(); ++i) {
 			if (book.order[i] != src) continue;
@@ -161,12 +156,11 @@
 
 ## 三、目录页与铺开
 
-目录页在根目录：部名作为小标题，篇名作为条目。链接相对于根目录，因此直接写 `Chapter 3/1-types.md`，不必经过 `md_rel`。
-
-铺开时先为每篇创建自己的目录，再写文件：`Chapter 3/1-types.md` 要落到 `Chapter 3/` 下，这个目录必须已经存在。公开入口 `weave_md` 排在 `匿名收尾` 之后，调用匿名段中的 `md_index` 与 `md_page`。
+目录页放在根目录：部名作为小标题，篇名作为条目。链接相对于根目录，直接写 `Chapter 3/1-types.md`。
+输出时先为每篇创建目录，再写文件：`Chapter 3/1-types.md` 位于 `Chapter 3/` 下，该目录必须已经存在。公开入口 `weave_md` 排在 `匿名收尾` 之后，调用匿名段中的 `md_index` 与 `md_page`。
 
 << md 铺开 >>= @
-	// 部可以嵌套，标题层级跟着深度走；散篇没有部名，就只剩列表项。
+	// 部可以嵌套，标题层级随深度变化；散篇没有部名，排成列表项。
 	void md_index_parts(std::ostringstream& out, const vector<Part>& parts, int level) {
 		int lv = level > 6 ? 6 : level;
 		for (const Part& p : parts) {
@@ -205,21 +199,19 @@
 	}
 ~@
 
-`md_path` 尽量保留目录结构。去掉 `book/` 前缀后，两条路径仍可能指向同一个文件，因此写盘前还需要检查重名，早报错比覆盖已有文件好。
-
-两个输出共用 `read_source` 与 `Piece`：一个把切片序列化为 JSON 交给浏览器中的阅读器，一个把切片写成 `.md` 文件。共用的是“如何切分原稿”，不共用“排版成什么标签”。
+`md_path` 保留目录结构。去掉 `book/` 前缀后，不同源路径仍可能对应同一文件，因此写出前检查重名，避免覆盖已有文件。
+两个输出共用 `read_source` 与 `Piece`：阅读器把切片序列化为 JSON，Markdown 导出把切片写成 `.md` 文件；两者共用原稿切分，各自排版。
 
 ## 四、命令行
 
-`weave` 增加一个开关，其余不变：
+`weave` 增加一个开关：
 
 ```
 nw weave --markdown -o /tmp/md 篇...
 ```
 
-默认生成阅读器 App（单文件 `index.html`）。把 Markdown 做成开关而不是另一个子命令，是因为两条路径的输入完全相同（同一份源、同一本从 AST 生成的书），差别只在输出。
-
-`make web` 生成阅读器单文件。要同时获得 Markdown，再运行一个目标。
+默认生成阅读器 App（单文件 `index.html`）。Markdown 与阅读器共用同一份源和同一本从 AST 生成的书，因此做成同一命令的开关，差别只在输出。
+`make web` 生成阅读器单文件，`make md` 生成 Markdown。
 
 ```
 make web                             # weave/index.html（单文件阅读 App）

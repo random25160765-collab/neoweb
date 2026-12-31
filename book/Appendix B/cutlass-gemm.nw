@@ -1,18 +1,14 @@
-# CUTLASS 的 GEMM：一份参数词典
+# CUTLASS 的 GEMM：参数词典
 
-出处：`~/Source/cutlass/examples/00_basic_gemm/basic_gemm.cu`（以及 `include/cutlass/gemm/**`）。
-
-阅读 CUTLASS 不是阅读流程，而是查阅词条：它的接口几乎全由模板参数构成，每个参数都在选择一种实现。因此这一篇按词典组织：先说明查法，再逐条解释，代码只作为词条的例证出现。
-
-这一篇不要求能够编译，它展示的是这套语法如何容纳跨四层抽象的真实代码：主机侧策略 → 线程块 → warp → 指令。
+出处：`cutlass/examples/00_basic_gemm/basic_gemm.cu`（以及 `include/cutlass/gemm/**`）。
+读 CUTLASS 的方式是查阅词条：它的接口几乎全由模板参数构成，每个参数都在选择具体实现。因此这篇按词典组织：先说明查法，再逐条解释。
+这里的代码不要求能够编译，重点在于展示这套语法如何容纳跨层次抽象的真实代码：主机侧策略 → 线程块 → warp → 指令。
 
 ## 一、怎么查这本词典
 
-每个词条包含三句话：取什么、决定什么、选错会怎样。按“从外到内”排列：先问题形状，再元素与布局，再策略，再四层切分，最后主机侧。
-
-`C = alpha · A · B + beta · C`，三个矩阵都按列主序存储。
-
-词典的目录就是这张接线表：八个块，逐条查阅。
+每个词条包含：取什么、决定什么、选错会怎样。按“从外到内”排列：先问题形状，再元素与布局，再策略，再按层次切分，最后主机侧。
+`C = alpha · A · B + beta · C`，A、B、C 都按列主序存储。
+词典的目录就是这张接线表，按块逐条查阅。
 
 !! gemm::
 
@@ -29,14 +25,14 @@ file<cu> gemm @
 
 ## 二、词条：问题形状
 
-- `M`、`N`、`K`：取矩阵维度。决定切多少块、循环走多远；选错（例如把 `K` 当成 `N`）不会崩溃，只会算出一半的结果。
-- `alpha`、`beta`：取缩放系数。决定“累加还是覆盖”；`beta = 0` 表示“不算旧 C”，写成 1 就会把上一次的结果加进去。
-- `lda`、`ldb`、`ldc`：取跨一列需要跳过的元素数，不是行数（可以是行数加 padding）。决定地址换算；选错的表现是“结果矩阵被斜着撕开”。
+- `M`、`N`、`K`：取矩阵维度。决定切多少块、循环走多远；选错（例如把 `K` 当成 `N`）不会崩溃，会算出一半的结果。
+- `alpha`、`beta`：取缩放系数。决定“累加还是覆盖”；`beta = 0` 表示“不算旧 C”，写成 1 就会把旧值加进去。
+- `lda`、`ldb`、`ldc`：取跨一列需要跳过的元素数，可以是行数加 padding。决定地址换算；选错的表现是“结果矩阵被斜着撕开”。
 
-参数表看起来啰嗦，其实每一项都在回答同一个问题：如何从下标计算地址。列主序下，第 `(i, j)` 个元素的地址是 `j * lda + i`。`ldc` 单独给出，因为 C 的布局不必与 A 相同。
+列主序下，第 `(i, j)` 个元素的地址是 `j * lda + i`。`ldc` 单独给出，因为 C 的布局不必与 A 相同。
 
 << problem >>= @
-	// 主机侧拿到的全部信息：形状、三个指针、三个 leading dimension、两个标量。
+	// 主机侧拿到的全部信息：形状、指针、leading dimension 与标量。
 	cudaError_t gemm_nn(int M, int N, int K,
 	                    float alpha, const float* A, int lda,
 	                                 const float* B, int ldb,
@@ -48,22 +44,22 @@ file<cu> gemm @
 - `ElementA` / `ElementB` / `ElementC`：取 `float`。决定精度与带宽；`half` 节省一半带宽，但如果累加类型随之改变，大 `K` 下的精度损失不容易察觉。
 - `LayoutA` / `LayoutB` / `LayoutC`：取 `ColumnMajor`。决定访存是否连续；三者的布局可以各不相同，混用是常见需求。
 
-六个词条在代码中写成一行六项。重复并非冗余——A、B、C 各自独立，正是这行代码要表达的事实：
+这些词条在代码中写成一行模板参数。A、B、C 各自独立，这行代码把各自的参数分别写出：
 
 << policy >>= @
 	using ColumnMajor = cutlass::layout::ColumnMajor;
 
-	// 三组 (元素类型, 布局)：A、B、C 各自独立。
+	// A、B、C 各自的 (元素类型, 布局)。
 	using Gemm = cutlass::gemm::device::Gemm<
 	    float, ColumnMajor,   // A
 	    float, ColumnMajor,   // B
 	    float, ColumnMajor>;  // C
 ~@
 
-只写六项就能运行，代价是无法调整。再向下一格，词条变成七个：
+这组参数可以运行，代价是无法调整。若要把策略也作为参数指定，写法变为：
 
 << policy-explicit >>= @
-	// 往下一格：把"策略"拆成三组数字。
+	// 把策略展开成显式参数。
 	using GemmExplicit = cutlass::gemm::device::Gemm<
 	    float, ColumnMajor, float, ColumnMajor, float, ColumnMajor,
 	    float,                                    // 累加器类型
@@ -80,17 +76,17 @@ file<cu> gemm @
 - `Arch`（`Sm80`）：取目标架构。决定可以使用哪条指令；选高了在旧卡上无法启动，选低了会浪费张量核。
 - `OpClass`（`OpClassTensorOp`）：取“是否使用张量核”。决定一条指令处理多少数据；选 `Simt` 就退回普通乘加，慢一个数量级。
 - `GemmShape<128,128,8>`：取线程块 tile。决定每个块计算 C 的哪一片；太大无法压住寄存器，太小共享内存搬运效率不足。
-- `GemmShape<64,64,8>`：取 warp tile。决定一个 warp 负责多少；它必须是线程块 tile 的因数。
-- `GemmShape<16,8,4>`：取指令形状。决定一条 `mma.sync` 的粒度；它由硬件固定，不是可调参数。
+- `GemmShape<64,64,8>`：取 warp tile。决定每个 warp 负责多少；它必须是线程块 tile 的因数。
+- `GemmShape<16,8,4>`：取指令形状。决定一条 `mma.sync` 的粒度，由硬件固定。
 - `LinearCombination<...>`：取 epilogue。决定计算完成后如何写入内存；写错就会丢失 `beta`。
 
-三个 `GemmShape` 是同一件事的三个尺度：线程块切分 C、warp 切分线程块、一条指令切分 warp。词条之间的关系，比词条本身更值得记录。
+`GemmShape` 在不同尺度上描述同一件事：线程块切分 C、warp 切分线程块、指令切分 warp。
 
-## 五、词条：四层各自算什么
+## 五、词条：各层分别算什么
 
-这四层在 CUTLASS 中是四个类模板；手写版本中，它们是四段代码。词条在这里变成“这一层只回答一个问题”。
+在 CUTLASS 中，这些层次对应类模板；在手写版本中，它们对应代码段。词条在这里变成提问：该层在算什么。
 
-- `blockIdx` / `blockDim`：线程块层。C 的坐标不是线程的坐标，需要先乘回去；`min(...)` 那两句不是防御性编程——`M`、`N` 很少是 tile 的整数倍，不限制边界会越界写入。
+- `blockIdx` / `blockDim`：线程块层。C 的坐标要从线程编号乘回去；`min(...)` 用于钳住边界，因为 `M`、`N` 很少是 tile 的整数倍，不限制会越界写入。
 
 << block-tile >>= @
 	// 这个线程块负责 C 的哪一块。边界必须钳住：M、N 通常不是 tile 的整数倍。
@@ -122,15 +118,15 @@ file<cu> gemm @
 	}
 ~@
 
-- `warp_m` / `lane`：warp 层。`threadIdx` 的高位确定 tile，低位确定“我在指令中的哪个位置”——这就是 CUTLASS 中“线程编号如何切分”的全部内容。
+- `warp_m` / `lane`：warp 层。`threadIdx` 的高位确定 tile，低位确定“我在指令中的哪个位置”，也就是 CUTLASS 中“线程编号如何切分”的全部内容。
 
 << warp-slice >>= @
-	// 一个线程块 128×128，warp 拿 64×64：2×2 个 warp 铺满，互不通信。
+	// 线程块 128×128，warp 拿 64×64：2×2 个 warp 铺满，互不通信。
 	int warp_m = (threadIdx.y * 32) / 64;   // 高位定 tile
 	int lane   = threadIdx.x % 32;          // 低位定"我在指令里的哪个位置"
 ~@
 
-- `mma.sync.m16n8k4`：指令层。到了这一层，代码不再是 C 语言，而是 PTX 的内联汇编，寄存器以 `%0`、`%1` 编号。写这段的人不需要知道 warp 在计算哪一块，只需要知道 32 个线程如何拼成一个 16×8 的矩阵。这是四层中唯一必须先了解硬件约定才能读懂的一层。
+- `mma.sync.m16n8k4`：指令层。到了这里，代码已是 PTX 的内联汇编，寄存器以 `%0`、`%1` 编号。写这段的人关心的是 32 个线程如何拼成 16×8 的矩阵，warp 在计算哪一块与之无关。在诸层之中，读懂它必须先了解硬件约定。
 
 << mma >>= @
 	asm volatile(
@@ -143,14 +139,14 @@ file<cu> gemm @
 
 ## 六、词条：主机侧
 
-- `Arguments`：取按值传入 kernel 的参数。决定初始化开销；主机侧有充裕时间准备参数，kernel 入口不应再计算一次。
+- `Arguments`：取按值传入 kernel 的参数。决定初始化开销；主机侧有充裕时间准备参数，kernel 入口不应重复计算。
 - `can_implement`：取静态检查（对齐、尺寸）。决定错误是在 launch 之前报告，还是等到 CUDA 的异步错误回调。
 
 << launch >>= @
 	Gemm gemm_op;
 	Gemm::Arguments args({M, N, K},   // 问题
-	                     {A, lda}, {B, ldb}, {C, ldc},   // 三个指针与步长
-	                     {alpha, beta});                 // 两个标量
+	                     {A, lda}, {B, ldb}, {C, ldc},   // 指针与步长
+	                     {alpha, beta});                 // 缩放系数
 
 	cutlass::Status status = gemm_op.can_implement(args);
 	if (status != cutlass::Status::kSuccess) return cutlass::Status::kErrorInvalidProblem;
@@ -160,10 +156,9 @@ file<cu> gemm @
 
 ## 七、词典体的读法
 
-词典体的用法是先查再读：拿到一份 CUTLASS 代码，先挑出那一行模板参数，逐个词条对照，四层的名称就清楚了。
+词典体的用法是先查再读：拿到 CUTLASS 代码，先挑出写了模板参数的那行声明，逐个词条对照，各层的名称就清楚了。
+它也有代价：不提供流程。想知道“数据从 A 到 C 走了什么路径”，需要自己把词条串联起来。主循环那段 `for (kk ...)` 在原文中是一整段模板展开，这里按原样放入，没有抽成片段，因为只被引用一次的名字会增加一层查找。
 
-它也有代价：不提供流程。想知道“数据从 A 到 C 走了什么路径”，需要自己把词条串联起来——主循环那段 `for (kk ...)` 在原文中是一整段模板展开，这里按原样放入，不再抽成片段：一个只被引用一次的名字，只会增加一层查找。
-
-最后一句是这份词典的总条目：模板参数不是配置，而是设计。修改一个词条，就是修改一种实现。
+最后是这份词典的总条目：模板参数属于设计，每个参数都对应实现上的选择；改动词条，就是改变实现。
 
 ~::
